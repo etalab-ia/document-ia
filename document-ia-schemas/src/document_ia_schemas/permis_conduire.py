@@ -10,27 +10,33 @@ from document_ia_schemas.field_metrics import Metric
 
 
 class PermisConduireModel(BaseModel):
-    numero_document: str = Field(
+    numero_document: Optional[str] = Field(
+        default=None,
         description="Identifiant unique du permis de conduire (format alphanumérique).",
         json_schema_extra={"metrics": Metric.COMPARE_NUMBER},
     )
     date_delivrance: FuzzyDate = Field(
+        default=None,
         description="Date de délivrance du permis de conduire (format JJ/MM/AAAA). Si absente, renseigner `null`.",
         json_schema_extra={"metrics": Metric.STRING_DATE_EQUALITY},
     )
     date_expiration: FuzzyDate = Field(
+        default=None,
         description="Date limite de validité du permis de conduire (format JJ/MM/AAAA). Si absente, renseigner `null`.",
         json_schema_extra={"metrics": Metric.STRING_DATE_EQUALITY},
     )
-    nom: str = Field(
+    nom: Optional[str] = Field(
+        default=None,
         description="Nom de famille du titulaire (en majuscules sur le document).",
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
-    prenom: str = Field(
+    prenom: Optional[str] = Field(
+        default=None,
         description="Prénom du titulaire (premier prénom).",
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
     date_naissance: FuzzyDate = Field(
+        default=None,
         description="Date de naissance du titulaire (format JJ/MM/AAAA). Si absente, renseigner `null`.",
         json_schema_extra={"metrics": Metric.STRING_DATE_EQUALITY},
     )
