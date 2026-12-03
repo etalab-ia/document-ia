@@ -112,45 +112,88 @@ PYTHONPATH=document-ia-worker/src uv run --no-project python -m document_ia_work
 
 ---
 
-## 4. Reproducible Multi-Stage Nix Container Artifacts & GHCR CD Pipeline
+## 4. Reproducible Multi-Stage Nix Container Artifacts & Dual-Registry CD Pipeline (GHCR + Scaleway)
 
-To eliminate unpinned OS package installation (`apt-get`), strip build tools from production containers, and satisfy target hosting requirements (**Decision D3**), all 6 deployment images are built using **multi-stage Nix** (`flake.nix` + `flake.lock`) and locked `uv sync`:
+To eliminate unpinned OS package installation (`apt-get`), strip build tools from production containers, and satisfy target hosting requirements (**Decision D3**, including Scaleway Kapsule Kubernetes nodes), all 6 deployment images are built for **`linux/amd64`** using **multi-stage Nix** (`flake.nix` + `flake.lock`) and locked `uv sync`:
 
 1. **Pinned Builder Stage**: `FROM nixos/nix:2.28.5@sha256:e2bff159b88c242722022a273d3832a4392f01dba35b796204d852b89042526e AS builder` builds the role's `runtime-*` environment (without `uv` or `git`) and `build-tools` separately. Python dependencies are cached in two layers (`uv sync --locked --no-dev --no-install-workspace` on manifests, then `uv sync --locked --no-dev --no-editable` on source code).
 2. **Minimal `FROM scratch` Runtime Stage**: Only the strict Nix runtime closure (`nix-store -qR /nix-env`) and `/app` are copied into `FROM scratch`. Neither `nix`, `uv`, nor `git` is present in any production image, and model weights in `worker` are never duplicated in `/nix/store`.
 3. **Least-Privilege Permissions**: `/app`, `.venv`, and `.models/` are owned by `root:root` (`0:0`) with read-only permissions for execution UID `10001:10001` (`chmod -R a-w,a+rX` on `.models/`). Only `/tmp`, `/home/appuser`, `/app/document-ia-evals/.streamlit` (for runtime `secrets.toml` generation), and `/app/document-ia-evals/src/document_ia_evals/static/review-pdfs` (for the PDF preview cache) are writable by `appuser`; all application source files remain read-only.
+4. **Explicit Architecture Pinning (`linux/amd64`)**: `docker/build-push-action` explicitly pins `platforms: linux/amd64` with `load: true`, ensuring full binary compatibility with Scaleway Kapsule worker nodes (`DEV1-M`, `PRO2-XXS`).
 
-| GHCR Image Repository | Dockerfile | Target | Role / Entrypoint |
-| :--- | :--- | :--- | :--- |
-| `ghcr.io/etalab-ia/document-ia-api` | `document-ia-api/Dockerfile` | *(default)* | FastAPI / Gunicorn + Uvicorn workers (`main:app`) |
-| `ghcr.io/etalab-ia/document-ia-worker` | `document-ia-worker/Dockerfile` | `worker` | Redis Stream worker + Tesseract + OpenCV + 4 verified models (`./bin/start_worker.sh`) |
-| `ghcr.io/etalab-ia/document-ia-remove-ppi` | `document-ia-worker/Dockerfile` | `remove_ppi` | Cron job `0 3 * * *` (`src/document_ia_task_scheduler/task/remove_ppi/main.py`) |
-| `ghcr.io/etalab-ia/document-ia-replicate-analytics` | `document-ia-worker/Dockerfile` | `replicate_analytics` | Cron job `0 5 * * *` (`src/document_ia_task_scheduler/task/replicate_analytics/main.py`) |
-| `ghcr.io/etalab-ia/document-ia-evals` | `document-ia-evals/Dockerfile` | *(default)* | Streamlit evaluation dashboard (`./start_evals.sh`) |
-| `ghcr.io/etalab-ia/document-ia-auto-scaler` | `document-ia-auto-scaler/Dockerfile` | *(default)* | Queue-lag auto-scaler daemon (`python -m document_ia_auto_scaler.main`) |
+| Component | GHCR Repository | Scaleway Private Registry (`SCW_REGISTRY_ENDPOINT`) | Dockerfile / Target | Role / Entrypoint |
+| :--- | :--- | :--- | :--- | :--- |
+| `document-ia-api` | `ghcr.io/etalab-ia/document-ia-api` | `<endpoint>/document-ia-api` | `document-ia-api/Dockerfile` *(default)* | FastAPI / Gunicorn + Uvicorn workers (`main:app`) |
+| `document-ia-worker` | `ghcr.io/etalab-ia/document-ia-worker` | `<endpoint>/document-ia-worker` | `document-ia-worker/Dockerfile` (`worker`) | Redis Stream worker + Tesseract + OpenCV + 4 verified models (`./bin/start_worker.sh`) |
+| `document-ia-remove-ppi` | `ghcr.io/etalab-ia/document-ia-remove-ppi` | `<endpoint>/document-ia-remove-ppi` | `document-ia-worker/Dockerfile` (`remove_ppi`) | Cron job `0 3 * * *` (`src/document_ia_task_scheduler/task/remove_ppi/main.py`) |
+| `document-ia-replicate-analytics` | `ghcr.io/etalab-ia/document-ia-replicate-analytics` | `<endpoint>/document-ia-replicate-analytics` | `document-ia-worker/Dockerfile` (`replicate_analytics`) | Cron job `0 5 * * *` (`src/document_ia_task_scheduler/task/replicate_analytics/main.py`) |
+| `document-ia-evals` | `ghcr.io/etalab-ia/document-ia-evals` | `<endpoint>/document-ia-evals` | `document-ia-evals/Dockerfile` *(default)* | Streamlit evaluation dashboard (`./start_evals.sh`) |
+| `document-ia-auto-scaler` | `ghcr.io/etalab-ia/document-ia-auto-scaler` | *Excluded (replaced by KEDA on Kapsule)* | `document-ia-auto-scaler/Dockerfile` *(default)* | Queue-lag auto-scaler daemon (`python -m document_ia_auto_scaler.main`) |
 
 ### Local Build & Verification Commands
 
 ```bash
-# Build all 6 images from the repository root
-docker build -f document-ia-api/Dockerfile -t document-ia-api:local .
-docker build -f document-ia-worker/Dockerfile --target worker -t document-ia-worker:local .
-docker build -f document-ia-worker/Dockerfile --target remove_ppi -t document-ia-remove-ppi:local .
-docker build -f document-ia-worker/Dockerfile --target replicate_analytics -t document-ia-replicate-analytics:local .
-docker build -f document-ia-evals/Dockerfile -t document-ia-evals:local .
-docker build -f document-ia-auto-scaler/Dockerfile -t document-ia-auto-scaler:local .
+# Build all 6 linux/amd64 images from the repository root
+docker build --platform linux/amd64 -f document-ia-api/Dockerfile -t document-ia-api:local .
+docker build --platform linux/amd64 -f document-ia-worker/Dockerfile --target worker -t document-ia-worker:local .
+docker build --platform linux/amd64 -f document-ia-worker/Dockerfile --target remove_ppi -t document-ia-remove-ppi:local .
+docker build --platform linux/amd64 -f document-ia-worker/Dockerfile --target replicate_analytics -t document-ia-replicate-analytics:local .
+docker build --platform linux/amd64 -f document-ia-evals/Dockerfile -t document-ia-evals:local .
+docker build --platform linux/amd64 -f document-ia-auto-scaler/Dockerfile -t document-ia-auto-scaler:local .
 ```
 
 ### Continuous Delivery Workflow (`.github/workflows/document-ia-cd.yml`)
 
-Triggered only on manual dispatch (`workflow_dispatch`, verification-only mode, never publishing to GHCR) and on `push` of a `v*` tag whose commit belongs to `main` (publish mode) — **not** on `pull_request` events or general branch commits:
-1. Enforces branch ancestry on `v*` tag pushes via `git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main` and `git merge-base --is-ancestor "${GITHUB_SHA}" origin/main`, failing closed if the tagged commit is not on `main`.
-2. Builds all 6 multi-stage Nix-backed container images locally.
-3. Verifies container hardening across all 6 images (`nix`, `uv`, and `git` are absent; `/app` and `.models/` are read-only for UID `10001`).
-4. Runs a **negative integrity test** (`--network none`) on `document-ia-worker` proving that flipping 1 byte in `yolov8m-world.pt` or `clip/ViT-B-32.pt` causes `model_artifacts --verify`, `get_yoloworld_model()`, and `detect_boxes()` to fail closed before `torch.load` / `clip.load`.
-5. Runs **offline smoke tests** (`--network none`) on all 6 images (including `_prewarm_models_and_trust_store()` and `detect_boxes()` in the worker image, and an actual PDF-preview write/read-back as UID `10001` in the evals image while verifying that application source remains read-only).
-6. When `should_push == 'true'`, logs in to GHCR (`docker/login-action` pinned by 40-char SHA) and pushes the already-verified local images to `ghcr.io/etalab-ia/*` (`<tag>`, `sha-<12>`, `latest`).
-7. Generates and uploads a **verifiable JSON & Markdown component inventory** recording the image SHA-256 digest, `repo_digest` and `published_tags` (on release pushes), Nix store runtime path, `flake.lock` SHA-256, `uv.lock` SHA-256, and all 4 verified model hashes.
+```mermaid
+flowchart TD
+    TRIG["Trigger: release (types: released) OR workflow_dispatch"] --> J1
+
+    subgraph J1["Job 1: build-verify-and-publish (matrix x6)<br/>permissions: contents: read, packages: write"]
+        META["Compute image tags & fail-closed guardrails<br/>- Semver v* tag & origin/main ancestry<br/>- SCW_REGISTRY_ENDPOINT non-empty & format check<br/>- Exclude auto-scaler from Scaleway<br/>- Fail-fast SCW_REGISTRY_SECRET_KEY check"] --> BUILD["Build Nix image (platforms: linux/amd64, load: true)"]
+        BUILD --> VERIFY["Hardening + Negative Integrity + Offline Smoke Tests"]
+        VERIFY --> GHCR["Push to GHCR (6 images: vX.Y.Z, sha-12, latest)"]
+        GHCR --> SCW["Login + Push to Scaleway<br/>(5 K8s images: vX.Y.Z, sha-12 — NO :latest)"]
+        SCW --> INV["Generate JSON inventory + Step Summary + Upload artifact"]
+    end
+
+    J1 -->|"needs: build-verify-and-publish<br/>if: event == release"| J2
+
+    subgraph J2["Job 2: update-release-notes<br/>permissions: contents: write"]
+        DL["Download all 6 inventory-* artifacts"] --> MERGE["Validate 6 components + Render idempotent Markdown table"]
+        MERGE --> REL["gh release edit (update between HTML markers)<br/>+ gh release upload release-images-inventory.json --clobber"]
+    end
+```
+
+#### Repository Configuration Required for Scaleway Publishing
+
+| GitHub Setting | Name | Example / Format | Security / Fail-Closed Behavior |
+| :--- | :--- | :--- | :--- |
+| Repository Variable | `SCW_REGISTRY_ENDPOINT` | `rg.fr-par.scw.cloud/registry-documentia-shared` | Must match `<host>/<namespace>` without `http(s)://` or trailing `/`. Empty or malformed values abort the job (`exit 1`) before any push to prevent a silent release gap on Scaleway. |
+| Repository Secret | `SCW_REGISTRY_SECRET_KEY` | Scaleway IAM API secret key (`username: nologin`) | Checked as non-empty prior to login (never echoed or logged). Docker credentials are automatically logged out by `docker/login-action` post-step. |
+
+#### Execution Stages & Least-Privilege Controls
+
+The workflow enforces `permissions: {}` at workflow root and splits execution across two least-privilege jobs. It is triggered on manual dispatch (`workflow_dispatch`, verification-only mode — never pushes to GHCR or Scaleway) and on stable GitHub Release publication (`release: types: [released]`).
+
+1. **Tag & Ancestry Enforcement (`id: meta`)**:
+   - All GitHub context expressions are passed through `env:` (zero `${{ ... }}` interpolation in shell `run:` bodies) to prevent GitHub Actions script injection.
+   - Enforces lowercase semver tag format (`^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`) and `origin/main` commit ancestry via `git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main` and `git merge-base --is-ancestor "${GITHUB_SHA}" origin/main`, failing closed otherwise.
+   - Computes GHCR tags (`<tag>`, `sha-<12>`, `latest`) for all 6 components and strictly **immutable** Scaleway tags (`<tag>`, `sha-<12>`, **never `:latest`**, which is rejected at plan-time by `document-ia-infra/stacks/apps`) for the 5 Kubernetes components (`matrix.role != 'auto-scaler'`).
+2. **Build & Verification (`build-verify-and-publish`)**:
+   - Builds all 6 multi-stage Nix-backed container images locally for `linux/amd64`.
+   - Verifies container hardening across all 6 images (`nix`, `uv`, and `git` are absent; `/app` and `.models/` are read-only for UID `10001`).
+   - Runs a **negative integrity test** (`--network none`) on `document-ia-worker` proving that flipping 1 byte in `yolov8m-world.pt` or `clip/ViT-B-32.pt` causes `model_artifacts --verify`, `get_yoloworld_model()`, and `detect_boxes()` to fail closed before `torch.load` / `clip.load`.
+   - Runs **offline smoke tests** (`--network none`) on all 6 images (including `_prewarm_models_and_trust_store()` and `detect_boxes()` in the worker image, and an actual PDF-preview write/read-back as UID `10001` in the evals image while verifying that application source remains read-only).
+3. **Dual-Registry Publishing (`GHCR` + `Scaleway`)**:
+   - When `should_push == 'true'`, logs in to GHCR (`docker/login-action` pinned by 40-char SHA) and pushes the verified local images to `ghcr.io/etalab-ia/*`, extracting the exact GHCR digest via fixed-string filtering (`grep -F "${IMAGE_REPO}@"`).
+   - When `scw_should_push == 'true'` (`SCW_REGISTRY_SECRET_KEY` having already been verified fail-fast before the Nix build and GHCR push to prevent split-brain), logs in to `${SCW_REGISTRY_HOST}` (`username: nologin`, same SHA-pinned `docker/login-action`), pushes the 5 Kubernetes images to `${SCW_REGISTRY_ENDPOINT}/*`, and extracts the Scaleway digest via `docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' ... | grep -F "${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}@"` (avoiding index `0`, which points to GHCR after dual-push).
+4. **Component Inventory & Step Summary**:
+   - Generates `dist/inventory/<artifact>-inventory.json` and uploads `inventory-<artifact>` recording `image_id`, `published_tags`, `repo_digest`, `scw_published_tags`, `scw_repo_digest`, `nix_runtime_store_path`, `flake_lock_sha256`, `uv_lock_sha256`, and all 4 verified model hashes.
+   - Publishes both GHCR and Scaleway tags/digests to `$GITHUB_STEP_SUMMARY` (explicitly noting KEDA exclusion for `document-ia-auto-scaler`).
+5. **Automated Release Enrichment (`update-release-notes`)**:
+   - Runs only when `github.event_name == 'release'` and all 6 matrix jobs succeed; it is the **only** job granted `permissions: { contents: write }` and requires no repository checkout.
+   - Downloads all `inventory-*` artifacts via SHA-pinned `actions/download-artifact`, fails closed if any of the 6 components is missing, builds a consolidated `release-images-inventory.json`, and idempotently updates the GitHub Release body between `<!-- document-ia-cd-images:start -->` and `<!-- document-ia-cd-images:end -->` with the published tags, immutable Scaleway & GHCR `@sha256:` digests, and build manifest.
+   - Attaches `release-images-inventory.json` as a release asset (`gh release upload --clobber`) to support automated digest pinning in `document-ia-infra/stacks/apps/Pulumi.prod.yaml`.
 
 ---
 
@@ -187,5 +230,5 @@ On Scalingo, deployments run through the Python buildpack:
 - [`document-ia-worker/bin/start_worker.sh`](../document-ia-worker/bin/start_worker.sh) exports `YOLO_OFFLINE="true"`, `YOLO_CONFIG_DIR="/tmp/Ultralytics"`, and `CLIP_WEIGHTS_PATH`, and along with `_prewarm_models_and_trust_store()` re-verifies all four SHA-256 digests and loads the bundled 2D-Doc PKI trust store at boot before loading weights into memory.
 
 ### 6.2. Verifiability vs. Bit-for-Bit Reproducibility
-- **Guaranteed Verifiability**: Every input to the build is cryptographically pinned (`flake.lock` NAR hashes for Nix system packages, `uv.lock` wheel/sdist SHA-256 hashes for Python packages, and SHA-256 digests + byte sizes for all four AI/OCR models). Each CD run publishes the resulting container image digest (`sha256:...`), `repo_digest`, and component inventory JSON.
-- **Explicit Scope Limit on Bit-for-Bit Reproducibility**: While input derivations are locked via Nix and `uv.lock`, Docker/BuildKit layer assembly (`RUN uv sync` filesystem timestamps and OCI layer metadata) is **not** claimed to be bit-for-bit identical across independent builds unless explicitly measured. Consumers and operators must verify deployments against the published GHCR image digest and component inventory artifact.
+- **Guaranteed Verifiability**: Every input to the build is cryptographically pinned (`flake.lock` NAR hashes for Nix system packages, `uv.lock` wheel/sdist SHA-256 hashes for Python packages, and SHA-256 digests + byte sizes for all four AI/OCR models). Each CD release run publishes the resulting container image digest (`sha256:...`), GHCR `repo_digest`, Scaleway `scw_repo_digest`, per-component inventory JSON artifacts, and a consolidated `release-images-inventory.json` asset attached to the GitHub Release.
+- **Explicit Scope Limit on Bit-for-Bit Reproducibility**: While input derivations are locked via Nix and `uv.lock`, Docker/BuildKit layer assembly (`RUN uv sync` filesystem timestamps and OCI layer metadata) is **not** claimed to be bit-for-bit identical across independent builds unless explicitly measured. Consumers and operators must verify deployments against the published Scaleway / GHCR immutable image digests (`@sha256:...`) and the release inventory artifact.
