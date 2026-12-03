@@ -17,11 +17,11 @@ dependencies = [
     "label-studio-sdk == 2.1.4",
     "requests == 2.34.2",
     "urllib3 == 2.8.0",
-    "boto3 == 1.43.126",
+    "boto3 == 1.44.12",
     "deepdiff == 9.1.0",
     "sqlalchemy == 2.1.8",
     "alembic == 1.20.1",
-    "pydantic == 2.14.3",
+    "pydantic == 2.14.4",
     "pydantic-settings == 2.16.2",
     "psycopg2-binary == 2.9.13",
     "document-ia-schemas",
@@ -29,8 +29,8 @@ dependencies = [
     "document-ia-api",
     "authlib == 1.9.5",
     "numpy == 2.5.1",
-    "openai == 3.46.0",
-    "botocore == 1.43.126",
+    "openai == 3.60.0",
+    "botocore == 1.44.12",
 ]
 
 [build-system]
