@@ -43,9 +43,11 @@ class ReplicateAnalytics(BaseScheduledJob):
 
         # The analytics schema is owned and migrated idempotently by this job
         # via migration_service.auto_migrate_analytics() before replication.
-        source_manager = DatabaseManager()
-        dest_manager = DatabaseManager(db_settings=replicate_analytics_settings)
+        source_manager: DatabaseManager | None = None
+        dest_manager: DatabaseManager | None = None
         try:
+            source_manager = DatabaseManager()
+            dest_manager = DatabaseManager(db_settings=replicate_analytics_settings)
             await migration_service.auto_migrate_analytics(
                 db_settings=replicate_analytics_settings,
                 db_manager=dest_manager,
@@ -53,26 +55,35 @@ class ReplicateAnalytics(BaseScheduledJob):
             await self._replicate_organizations(source_manager, dest_manager)
             await self._replicate_events(source_manager, dest_manager)
         finally:
-            await dest_manager.dispose_async()
-            await source_manager.dispose_async()
+            if dest_manager is not None:
+                await dest_manager.dispose_async()
+            if source_manager is not None:
+                await source_manager.dispose_async()
 
     async def _replicate_organizations(
         self, source_manager: DatabaseManager, dest_manager: DatabaseManager
     ) -> None:
-        async with source_manager.local_session() as source_session:
-            result = await source_session.execute(select(OrganizationEntity))
-            orgs = [
-                self._to_replicated_organization(org) for org in result.scalars().all()
-            ]
+        try:
+            async with source_manager.local_session() as source_session:
+                result = await source_session.execute(select(OrganizationEntity))
+                orgs = [
+                    self._to_replicated_organization(org)
+                    for org in result.scalars().all()
+                ]
 
-        async with dest_manager.local_session() as dest_session:
-            org_repository = OrganizationRepository(dest_session)
-            # Unitary upsert per row is deliberate: organization is a small
-            # reference table (max ~1000 rows), so a full row-by-row upsert is
-            # simple and fast enough here; no need for a bulk statement.
-            for org in orgs:
-                await org_repository.upsert(org)
-            await dest_session.commit()
+            async with dest_manager.local_session() as dest_session:
+                org_repository = OrganizationRepository(dest_session)
+                # Unitary upsert per row is deliberate: organization is a small
+                # reference table (max ~1000 rows), so a full row-by-row upsert is
+                # simple and fast enough here; no need for a bulk statement.
+                for org in orgs:
+                    await org_repository.upsert(org)
+                await dest_session.commit()
+        except Exception as e:
+            logger.error("Error while replicating organizations: %s", type(e).__name__)
+            raise RuntimeError(
+                f"Error while replicating organizations: {type(e).__name__}"
+            ) from None
 
         logger.info(f"Replicated {len(orgs)} organizations")
 
@@ -101,9 +112,11 @@ class ReplicateAnalytics(BaseScheduledJob):
                 total_replicated += len(events)
             except Exception as e:
                 logger.error(
-                    f"Error while replicating events batch: {type(e).__name__}"
+                    "Error while replicating events batch: %s", type(e).__name__
                 )
-                break
+                raise RuntimeError(
+                    f"Error while replicating events batch: {type(e).__name__}"
+                ) from None
 
             if len(events) < batch_size:
                 break

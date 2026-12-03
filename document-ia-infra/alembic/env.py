@@ -1,5 +1,4 @@
 from logging.config import fileConfig
-import re
 from typing import Any
 
 from alembic import context
@@ -9,8 +8,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from document_ia_infra.data.data_settings import database_settings as settings
 from document_ia_infra.data.database import Base
-
-_SCHEMA_IDENTIFIER_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+from document_ia_infra.data.schema_validation import validate_schema_identifier
 
 target_metadata = Base.metadata
 
@@ -59,11 +57,7 @@ async def run_migrations_online() -> None:
     else:
         connect_args: dict[str, Any] = {}
         if schema:
-            if not _SCHEMA_IDENTIFIER_RE.fullmatch(schema):
-                raise ValueError(
-                    f"Invalid PostgreSQL schema identifier: {schema!r}. "
-                    r"Expected pattern \A[A-Za-z_][A-Za-z0-9_]{0,62}\Z."
-                )
+            schema = validate_schema_identifier(schema)
             connect_args["server_settings"] = {"search_path": f'"{schema}", public'}
         if ssl_context is not None:
             connect_args["ssl"] = ssl_context
@@ -83,7 +77,7 @@ async def run_migrations_online() -> None:
 
 def do_run_migrations(connection: Connection) -> None:
     schema = config.attributes.get("schema", None)
-    context_kwargs = {
+    context_kwargs: dict[str, Any] = {
         "connection": connection,
         "target_metadata": target_metadata,
         "compare_type": True,
@@ -99,7 +93,7 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
-def run():
+def run() -> None:
     """
     Point d’entrée utilisé par alembic.command.* ; détermine offline/online.
     """

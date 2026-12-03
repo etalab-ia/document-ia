@@ -384,13 +384,13 @@ Purpose:
 Behavior:
 - `organization`: full replication with per-row upsert (small reference table, up to ~1000 rows).
 - `event_store`: incremental replication using destination cursor `MAX(created_at)` and source filter `created_at >= cursor`.
-- deduplication at insert-time with `INSERT ... ON CONFLICT (id) DO NOTHING`.
+- deduplication at insert-time with `INSERT ... ON CONFLICT (id) DO UPDATE`.
 - anonymization on copied events only (source entities are not mutated):
   - `WorkflowExecutionStarted`: clear `file_info` and `metadata`,
   - `WorkflowExecutionStepCompleted`: clear `final_result`.
 
 Idempotency and loop completion:
-- re-reading the boundary timestamp is expected and safe (`ON CONFLICT` drops duplicates),
+- re-reading the boundary timestamp is expected and safe (`ON CONFLICT (id) DO UPDATE` updates duplicates idempotently),
 - loop stops on incomplete batch (`len(events) < ANALYTICS_EVENT_BATCH_SIZE`),
 - cursor advances to the last fetched `created_at`.
 
@@ -398,8 +398,9 @@ Environment variables:
 - Analytics DB connection (optional, shared settings):
   - `ANALYTICS_POSTGRESQL_URL`
   - or `ANALYTICS_POSTGRES_HOST`, `ANALYTICS_POSTGRES_PORT`, `ANALYTICS_POSTGRES_DB`, `ANALYTICS_POSTGRES_USER`, `ANALYTICS_POSTGRES_PASSWORD`, `ANALYTICS_POSTGRES_SSL_MODE`
+  - `ANALYTICS_POSTGRES_SCHEMA` (optional target schema, e.g. `data_prod`)
 - Task tuning:
-  - `ANALYTICS_EVENT_BATCH_SIZE` (default: `5000`)
+  - `ANALYTICS_EVENT_BATCH_SIZE` (default: `2000`)
 
 ### PaaS & Kubernetes rollout (Scaleway / Scalingo)
 

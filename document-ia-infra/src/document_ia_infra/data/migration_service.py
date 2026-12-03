@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import re
 import ssl
 from pathlib import Path
 
@@ -21,20 +20,12 @@ from document_ia_infra.data.database import (
     database_manager,
     get_analytics_database_manager,
 )
+from document_ia_infra.data.schema_validation import validate_schema_identifier
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_IDENTIFIER_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
-
-
-def _validate_schema_identifier(schema: str) -> str:
-    """Validate a PostgreSQL schema identifier before interpolating it in SQL."""
-    if not _SCHEMA_IDENTIFIER_RE.fullmatch(schema):
-        raise ValueError(
-            f"Invalid PostgreSQL schema identifier: {schema!r}. "
-            r"Expected pattern \A[A-Za-z_][A-Za-z0-9_]{0,62}\Z."
-        )
-    return schema
+# Backwards-compatible alias
+_validate_schema_identifier = validate_schema_identifier
 
 
 def _is_insufficient_privilege_error(exc: DBAPIError) -> bool:
@@ -107,14 +98,13 @@ class MigrationService:
     ) -> str | None:
         """Retourne la révision Alembic en DB (ou None si table absente)."""
         if schema:
-            _validate_schema_identifier(schema)
+            validate_schema_identifier(schema)
+            query = f'SELECT version_num FROM "{schema}".alembic_version'
+        else:
+            query = "SELECT version_num FROM alembic_version"
         async with engine.connect() as conn:
-            if schema:
-                await conn.exec_driver_sql(f'SET search_path TO "{schema}", public')
             try:
-                res = await conn.exec_driver_sql(
-                    "SELECT version_num FROM alembic_version"
-                )
+                res = await conn.exec_driver_sql(query)
                 return res.scalar_one_or_none()
             except ProgrammingError:
                 # table alembic_version absente
@@ -155,7 +145,7 @@ class MigrationService:
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         if schema:
-            _validate_schema_identifier(schema)
+            validate_schema_identifier(schema)
 
         cfg = Config(str(self.alembic_ini_path))
         # Pass the DB URL via attributes rather than set_main_option("sqlalchemy.url", ...)
@@ -258,7 +248,7 @@ class MigrationService:
         )
 
         if schema:
-            _validate_schema_identifier(schema)
+            validate_schema_identifier(schema)
             async with analytics_manager.async_engine.begin() as conn:
                 exists_res = await conn.execute(
                     text(

@@ -11,7 +11,7 @@ Alembic is used to manage database schema changes in a version-controlled manner
 The Alembic configuration is set up to work with our existing database setup:
 
 - **Database URL**: Dynamically built from environment variables
-- **Models**: Automatically imports all models from `infra.database.models`
+- **Models**: Automatically imports all models from `document_ia_infra.data.*`
 - **Target Metadata**: Uses the SQLAlchemy Base metadata
 
 ## Usage
@@ -46,10 +46,10 @@ uv run alembic -c ../document-ia-infra/alembic.ini upgrade head --sql > migratio
 
 ## Migration Workflow
 
-1. **Make model changes**: Update your SQLAlchemy models in `infra/database/models/`
-2. **Generate migration**: Run `uv run alembic revision --autogenerate -m "Description"`
+1. **Make model changes**: Update your SQLAlchemy models in `document-ia-infra/src/document_ia_infra/data/`
+2. **Generate migration**: Run `uv run alembic -c ../document-ia-infra/alembic.ini revision --autogenerate -m "Description"` (from `document-ia-api/`)
 3. **Review migration**: Check the generated migration file in `versions/`
-4. **Apply migration**: Run `uv run alembic upgrade head`
+4. **Apply migration**: Run `uv run alembic -c ../document-ia-infra/alembic.ini upgrade head` (from `document-ia-api/`)
 5. **Commit changes**: Commit both model changes and migration files
 
 ## Important Notes
@@ -62,13 +62,15 @@ uv run alembic -c ../document-ia-infra/alembic.ini upgrade head --sql > migratio
 
 ## Environment Variables
 
-Make sure the following environment variables are set:
+Make sure the following environment variables are set (either `POSTGRESQL_URL` or the individual components):
 
+- `POSTGRESQL_URL` (optional full PostgreSQL connection URL)
 - `POSTGRES_HOST`
 - `POSTGRES_PORT`
 - `POSTGRES_DB`
 - `POSTGRES_USER`
 - `POSTGRES_PASSWORD`
+- `POSTGRES_SSL_MODE` (optional SSL mode, e.g. `require`, `prefer`, `allow`)
 
 ## Troubleshooting
 
@@ -82,18 +84,18 @@ If you encounter connection issues, verify:
 ### Migration Conflicts
 
 If you have migration conflicts:
-1. Check the migration history with `alembic history`
+1. Check the migration history with `uv run alembic -c ../document-ia-infra/alembic.ini history`
 2. Resolve conflicts by editing migration files (before applying)
-3. Use `alembic stamp` to mark the database at a specific revision if needed
+3. Use `uv run alembic -c ../document-ia-infra/alembic.ini stamp` to mark the database at a specific revision if needed
 
 ### Rollback
 
 To rollback a migration:
 ```bash
-uv run alembic downgrade -1
+uv run alembic -c ../document-ia-infra/alembic.ini downgrade -1
 ```
 
 To rollback to a specific revision:
 ```bash
-uv run alembic downgrade <revision_id>
+uv run alembic -c ../document-ia-infra/alembic.ini downgrade <revision_id>
 ```

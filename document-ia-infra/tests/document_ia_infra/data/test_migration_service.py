@@ -8,11 +8,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
+from document_ia_infra.data.data_settings import DatabaseSettings
+from document_ia_infra.data.database import DatabaseManager
 from document_ia_infra.data.migration_service import (
     MigrationService,
     _find_project_root,
-    _validate_schema_identifier,
 )
+from document_ia_infra.data.schema_validation import validate_schema_identifier
 
 
 def _make_scalar_result(value: object) -> MagicMock:
@@ -228,12 +230,10 @@ async def test_auto_migrate_analytics_reraises_non_privilege_dbapi_error() -> No
 async def test_auto_migrate_analytics_rejects_invalid_schema_identifier(
     invalid_schema: str,
 ) -> None:
-    if invalid_schema:
-        with pytest.raises(ValueError, match="Invalid PostgreSQL schema identifier"):
-            _validate_schema_identifier(invalid_schema)
-    else:
-        with pytest.raises(ValueError, match="Invalid PostgreSQL schema identifier"):
-            _validate_schema_identifier(invalid_schema)
+    with pytest.raises(ValueError, match="Invalid PostgreSQL schema identifier"):
+        validate_schema_identifier(invalid_schema)
+
+    if not invalid_schema:
         return
 
     service = MigrationService()
@@ -255,6 +255,90 @@ async def test_auto_migrate_analytics_rejects_invalid_schema_identifier(
 
         mock_manager.async_engine.begin.assert_not_called()
         mock_run_migrations.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_db_revision_queries_qualified_schema_without_public_fallback() -> (
+    None
+):
+    service = MigrationService()
+
+    mock_conn = AsyncMock()
+    mock_conn.exec_driver_sql.return_value = _make_scalar_result("rev_123")
+    mock_engine = MagicMock()
+    mock_engine.connect.return_value.__aenter__.return_value = mock_conn
+
+    rev = await service._get_db_revision(mock_engine, schema="data_dev")
+
+    assert rev == "rev_123"
+    mock_conn.exec_driver_sql.assert_awaited_once_with(
+        'SELECT version_num FROM "data_dev".alembic_version'
+    )
+
+    # When the schema's alembic_version table does not exist yet, return None
+    # without falling back to public.alembic_version.
+    mock_conn.exec_driver_sql.reset_mock()
+    mock_conn.exec_driver_sql.side_effect = ProgrammingError(
+        'SELECT version_num FROM "data_dev".alembic_version',
+        {},
+        Exception('relation "data_dev.alembic_version" does not exist'),
+    )
+    missing_rev = await service._get_db_revision(mock_engine, schema="data_dev")
+    assert missing_rev is None
+    mock_conn.exec_driver_sql.assert_awaited_once_with(
+        'SELECT version_num FROM "data_dev".alembic_version'
+    )
+
+
+def test_validate_schema_identifier_does_not_echo_raw_value() -> None:
+    secret_url = "postgresql://admin:super_secret_password@db.internal:5432/analytics"
+    with pytest.raises(ValueError) as exc_info:
+        validate_schema_identifier(secret_url)
+
+    message = str(exc_info.value)
+    assert f"length={len(secret_url)}" in message
+    assert "super_secret_password" not in message
+    assert secret_url not in message
+
+
+def test_database_manager_quotes_and_validates_postgres_schema() -> None:
+    valid_settings = DatabaseSettings(
+        POSTGRESQL_URL="postgresql://user:pass@localhost:5432/analytics",
+        POSTGRES_SCHEMA="Data_Prod",
+    )
+
+    with (
+        patch(
+            "document_ia_infra.data.database.create_async_engine"
+        ) as mock_async_engine,
+        patch("document_ia_infra.data.database.create_engine") as mock_sync_engine,
+    ):
+        manager = DatabaseManager(db_settings=valid_settings)
+        assert manager.engine_kwargs["hide_parameters"] is True
+        assert (
+            manager.engine_kwargs["connect_args"]["server_settings"]["search_path"]
+            == '"Data_Prod", public'
+        )
+        mock_async_engine.assert_called_once()
+
+        manager._ensure_sync_engine()
+        mock_sync_engine.assert_called_once()
+        sync_kwargs = mock_sync_engine.call_args.kwargs
+        assert (
+            sync_kwargs["connect_args"]["options"]
+            == '-c search_path="Data_Prod",public'
+        )
+        assert "server_settings" not in sync_kwargs["connect_args"]
+
+    invalid_settings = DatabaseSettings(
+        POSTGRESQL_URL="postgresql://user:pass@localhost:5432/analytics",
+        POSTGRES_SCHEMA='bad"; DROP TABLE organization; --',
+    )
+    with patch("document_ia_infra.data.database.create_async_engine") as mock_engine:
+        with pytest.raises(ValueError) as exc_info:
+            DatabaseManager(db_settings=invalid_settings)
+        assert "DROP TABLE" not in str(exc_info.value)
+        mock_engine.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -482,13 +566,13 @@ def test_validate_schema_identifier_rejects_trailing_newline_and_length_over_63(
     None
 ):
     with pytest.raises(ValueError, match="Invalid PostgreSQL schema identifier"):
-        _validate_schema_identifier("data_prod\n")
+        validate_schema_identifier("data_prod\n")
 
     with pytest.raises(ValueError, match="Invalid PostgreSQL schema identifier"):
-        _validate_schema_identifier("a" * 64)
+        validate_schema_identifier("a" * 64)
 
     max_len_schema = "a" * 63
-    assert _validate_schema_identifier(max_len_schema) == max_len_schema
+    assert validate_schema_identifier(max_len_schema) == max_len_schema
 
 
 @pytest.mark.asyncio
