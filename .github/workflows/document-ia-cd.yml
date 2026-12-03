@@ -179,8 +179,13 @@ jobs:
           import gunicorn
           import uvicorn
           from document_ia_api.main import app
+          from document_ia_infra.data.migration_service import MigrationService
+          svc = MigrationService()
+          assert svc.alembic_ini_path.is_file(), f'missing {svc.alembic_ini_path}'
+          assert svc.alembic_script_location.is_dir(), f'missing {svc.alembic_script_location}'
+          assert (svc.alembic_script_location / 'env.py').is_file()
           assert app.title is not None
-          print('API smoke test OK:', app.title)
+          print('API smoke test OK:', app.title, 'alembic=', svc.alembic_ini_path)
           "
               ;;
             worker)
@@ -225,11 +230,19 @@ jobs:
                 -e REDIS_HOST -e REDIS_PORT -e REDIS_DB -e S3_ENDPOINT_URL -e S3_ACCESS_KEY_ID -e S3_SECRET_ACCESS_KEY \
                 -e S3_BUCKET_NAME -e S3_REGION_NAME -e LOKI_LOGGING_ENABLED \
                 --entrypoint python "$TAG" -c "
+          import importlib.util
           from pathlib import Path
+          assert importlib.util.find_spec('document_ia_api') is None, 'document_ia_api must not be installed in replicate-analytics image'
+          from document_ia_infra.data.migration_service import MigrationService
           from document_ia_task_scheduler.task.replicate_analytics.job import ReplicateAnalytics
+          svc = MigrationService()
+          assert svc.alembic_ini_path.is_file(), f'missing {svc.alembic_ini_path}'
+          assert svc.alembic_script_location.is_dir(), f'missing {svc.alembic_script_location}'
+          assert (svc.alembic_script_location / 'env.py').is_file()
+          assert (svc.alembic_script_location / 'versions' / '4f4ecb83db27_create_document_ia_organization_and_.py').is_file()
           assert not Path('/app/document-ia-worker/.models/yolov8m-world.pt').exists()
           assert ReplicateAnalytics is not None
-          print('ReplicateAnalytics scheduler image smoke test OK')
+          print('ReplicateAnalytics scheduler image smoke test OK, alembic=', svc.alembic_ini_path)
           "
               ;;
             evals)

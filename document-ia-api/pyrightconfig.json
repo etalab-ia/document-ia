@@ -9,8 +9,7 @@
   ],
   "ignore": [
     "**/pycache",
-    "**/tests/**",
-    "alembic/versions"
+    "**/tests/**"
   ],
   "extraPaths": [
     "src",

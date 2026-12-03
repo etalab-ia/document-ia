@@ -1,4 +1,5 @@
 from logging.config import fileConfig
+from typing import Any
 
 from alembic import context
 from sqlalchemy import pool
@@ -7,6 +8,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from document_ia_infra.data.data_settings import database_settings as settings
 from document_ia_infra.data.database import Base
+from document_ia_infra.data.schema_validation import validate_schema_identifier
 
 target_metadata = Base.metadata
 
@@ -18,7 +20,9 @@ if config.config_file_name is not None and not config.attributes.get(
 
 
 def get_url() -> str:
-    url = config.get_main_option("sqlalchemy.url")
+    url = config.attributes.get("sqlalchemy_url")
+    if url is None:
+        url = config.get_main_option("sqlalchemy.url")
     if url is None:
         # Used with cli execution
         url = settings.get_database_url(async_connection=True)
@@ -41,13 +45,22 @@ def run_migrations_offline() -> None:
 async def run_migrations_online() -> None:
     connectable = config.attributes.get("connection", None)
     schema = config.attributes.get("schema", None)
+    if "ssl_context" in config.attributes:
+        ssl_context = config.attributes["ssl_context"]
+    else:
+        # CLI execution: honor POSTGRES_SSL_MODE from database_settings
+        ssl_context = settings.get_ssl_context()
+
     if connectable is not None:
         async with connectable:
             await connectable.run_sync(do_run_migrations)
     else:
-        connect_args = {}
+        connect_args: dict[str, Any] = {}
         if schema:
-            connect_args["server_settings"] = {"search_path": f"{schema}, public"}
+            schema = validate_schema_identifier(schema)
+            connect_args["server_settings"] = {"search_path": f'"{schema}", public'}
+        if ssl_context is not None:
+            connect_args["ssl"] = ssl_context
         # If no connection is provided in config, we create one
         connectable = create_async_engine(
             get_url(),
@@ -55,14 +68,16 @@ async def run_migrations_online() -> None:
             future=True,
             connect_args=connect_args,
         )
-        async with connectable.connect() as connection:
-            await connection.run_sync(do_run_migrations)
-        await connectable.dispose()
+        try:
+            async with connectable.connect() as connection:
+                await connection.run_sync(do_run_migrations)
+        finally:
+            await connectable.dispose()
 
 
 def do_run_migrations(connection: Connection) -> None:
     schema = config.attributes.get("schema", None)
-    context_kwargs = {
+    context_kwargs: dict[str, Any] = {
         "connection": connection,
         "target_metadata": target_metadata,
         "compare_type": True,
@@ -78,7 +93,7 @@ def do_run_migrations(connection: Connection) -> None:
         context.run_migrations()
 
 
-def run():
+def run() -> None:
     """
     Point d’entrée utilisé par alembic.command.* ; détermine offline/online.
     """

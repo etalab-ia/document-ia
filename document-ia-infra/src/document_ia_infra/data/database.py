@@ -14,6 +14,7 @@ from document_ia_infra.data.data_settings import (
     analytics_database_settings,
 )
 from document_ia_infra.data.data_settings import database_settings as settings
+from document_ia_infra.data.schema_validation import validate_schema_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class DatabaseManager:
         self.engine_kwargs: Dict[str, Any] = {
             "echo": False,
             "future": True,
+            "hide_parameters": True,
         }
 
         self.ssl_context = db_settings.get_ssl_context()
@@ -46,9 +48,10 @@ class DatabaseManager:
             self.engine_kwargs["connect_args"] = {"ssl": self.ssl_context}
 
         if db_settings.POSTGRES_SCHEMA:
+            schema = validate_schema_identifier(db_settings.POSTGRES_SCHEMA)
             connect_args = self.engine_kwargs.setdefault("connect_args", {})
             server_settings = connect_args.setdefault("server_settings", {})
-            server_settings["search_path"] = f"{db_settings.POSTGRES_SCHEMA}, public"
+            server_settings["search_path"] = f'"{schema}", public'
 
         if use_null_pool:
             self.async_engine = create_async_engine(
@@ -86,11 +89,10 @@ class DatabaseManager:
             return
         sync_engine_kwargs = {**self.engine_kwargs}
         if self.db_settings.POSTGRES_SCHEMA:
+            schema = validate_schema_identifier(self.db_settings.POSTGRES_SCHEMA)
             sync_connect_args = dict(sync_engine_kwargs.get("connect_args", {}))
             sync_connect_args.pop("server_settings", None)
-            sync_connect_args["options"] = (
-                f"-c search_path={self.db_settings.POSTGRES_SCHEMA},public"
-            )
+            sync_connect_args["options"] = f'-c search_path="{schema}",public'
             sync_engine_kwargs["connect_args"] = sync_connect_args
         # NullPool to avoid holding connections in sync contexts
         sync_engine_kwargs["poolclass"] = NullPool
