@@ -3,8 +3,6 @@ name: document-ia Deployment Artifacts CD (Nix + GHCR + Scaleway)
 on:
   release:
     types: [released]
-  # TODO(before-merge): remove temporary pull_request trigger once Scaleway CD validation on PR is complete
-  pull_request:
   workflow_dispatch:
 
 permissions: {}
@@ -70,8 +68,6 @@ jobs:
           ARTIFACT: ${{ matrix.artifact }}
           ROLE: ${{ matrix.role }}
           RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
 
@@ -79,12 +75,9 @@ jobs:
           LOCAL_TAG="${ARTIFACT}:${GITHUB_SHA}"
           SHOULD_PUSH="false"
           GHCR_TAGS="${LOCAL_TAG}"
-          PUSH_MODE="none"
           RELEASE_TAG=""
-          PR_TAG=""
 
           SEMVER_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
-          PR_NUMBER_RE='^[0-9]+$'
           SCW_ENDPOINT_RE='^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9._/-]*$'
 
           if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
@@ -102,25 +95,10 @@ jobs:
 
             SHOULD_PUSH="true"
             GHCR_TAGS="${IMAGE_REPO}:${REF_NAME},${IMAGE_REPO}:sha-${GITHUB_SHA:0:12},${IMAGE_REPO}:latest"
-            PUSH_MODE="release"
             RELEASE_TAG="${REF_NAME}"
-          # TODO(before-merge): remove temporary pull_request push branch once PR validation is complete
-          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            if [[ -n "${PR_HEAD_REPO:-}" && "${PR_HEAD_REPO}" == "${GITHUB_REPOSITORY:-}" && "${PR_NUMBER:-}" =~ ${PR_NUMBER_RE} ]]; then
-              PR_TAG="pr-${PR_NUMBER}-sha-${GITHUB_SHA:0:12}"
-              SHOULD_PUSH="true"
-              GHCR_TAGS="${IMAGE_REPO}:${PR_TAG}"
-              PUSH_MODE="pr"
-            else
-              SHOULD_PUSH="false"
-              GHCR_TAGS="${LOCAL_TAG}"
-              PUSH_MODE="none"
-              echo "::notice::Registry push is disabled for pull requests originating from forks (dry-run verification only)."
-            fi
           else
             SHOULD_PUSH="false"
             GHCR_TAGS="${LOCAL_TAG}"
-            PUSH_MODE="none"
           fi
 
           if [[ "${SHOULD_PUSH}" == "true" && "${ROLE}" != "auto-scaler" ]]; then
@@ -136,14 +114,7 @@ jobs:
 
             SCW_REGISTRY_HOST="${SCW_REGISTRY_ENDPOINT%%/*}"
             SCW_SHOULD_PUSH="true"
-            if [[ "${PUSH_MODE}" == "release" ]]; then
-              SCW_TAGS="${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:${RELEASE_TAG},${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:sha-${GITHUB_SHA:0:12}"
-            elif [[ "${PUSH_MODE}" == "pr" ]]; then
-              SCW_TAGS="${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:${PR_TAG}"
-            else
-              echo "::error::Unsupported push mode '${PUSH_MODE}' for Scaleway Container Registry."
-              exit 1
-            fi
+            SCW_TAGS="${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:${RELEASE_TAG},${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:sha-${GITHUB_SHA:0:12}"
           else
             SCW_SHOULD_PUSH="false"
             SCW_REGISTRY_HOST=""
