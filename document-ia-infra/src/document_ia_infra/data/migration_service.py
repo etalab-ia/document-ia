@@ -24,15 +24,15 @@ from document_ia_infra.data.database import (
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SCHEMA_IDENTIFIER_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 
 
 def _validate_schema_identifier(schema: str) -> str:
     """Validate a PostgreSQL schema identifier before interpolating it in SQL."""
-    if not _SCHEMA_IDENTIFIER_RE.match(schema):
+    if not _SCHEMA_IDENTIFIER_RE.fullmatch(schema):
         raise ValueError(
             f"Invalid PostgreSQL schema identifier: {schema!r}. "
-            "Expected pattern ^[A-Za-z_][A-Za-z0-9_]*$."
+            r"Expected pattern \A[A-Za-z_][A-Za-z0-9_]{0,62}\Z."
         )
     return schema
 
@@ -158,13 +158,15 @@ class MigrationService:
             _validate_schema_identifier(schema)
 
         cfg = Config(str(self.alembic_ini_path))
-        cfg.set_main_option("sqlalchemy.url", db_url)
+        # Pass the DB URL via attributes rather than set_main_option("sqlalchemy.url", ...)
+        # to bypass ConfigParser %-interpolation (prevents crashes & credential leaks
+        # when passwords contain percent-encoded or literal '%' characters).
+        cfg.attributes["sqlalchemy_url"] = db_url
         cfg.set_main_option("script_location", str(self.alembic_script_location))
         # Ne pas laisser Alembic reconfigurer les logs
         cfg.attributes["skip_file_config"] = True
         cfg.attributes["is_analytics"] = is_analytics
-        if ssl_context is not None:
-            cfg.attributes["ssl_context"] = ssl_context
+        cfg.attributes["ssl_context"] = ssl_context
         if schema:
             cfg.attributes["schema"] = schema
 

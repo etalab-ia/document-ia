@@ -476,3 +476,56 @@ def test_migration_service_custom_project_root(tmp_path: Path) -> None:
     service = MigrationService(project_root=custom_root)
     assert service.alembic_ini_path == custom_root / "alembic.ini"
     assert service.alembic_script_location == custom_root / "alembic"
+
+
+def test_validate_schema_identifier_rejects_trailing_newline_and_length_over_63() -> (
+    None
+):
+    with pytest.raises(ValueError, match="Invalid PostgreSQL schema identifier"):
+        _validate_schema_identifier("data_prod\n")
+
+    with pytest.raises(ValueError, match="Invalid PostgreSQL schema identifier"):
+        _validate_schema_identifier("a" * 64)
+
+    max_len_schema = "a" * 63
+    assert _validate_schema_identifier(max_len_schema) == max_len_schema
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_handles_percent_in_db_url_via_attributes() -> None:
+    service = MigrationService()
+    percent_url = "postgresql+asyncpg://user:p%25ss%word@localhost:5432/db"
+    captured_cfg = {}
+
+    def fake_upgrade(cfg, target):
+        captured_cfg["cfg"] = cfg
+        captured_cfg["target"] = target
+
+    mock_engine = MagicMock()
+    with (
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            side_effect=[None, None],
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade",
+            side_effect=fake_upgrade,
+        ),
+    ):
+        await service._run_migrations(
+            db_url=percent_url,
+            engine=mock_engine,
+            label="(test percent url)",
+            is_analytics=True,
+            ssl_context=None,
+        )
+
+    cfg = captured_cfg["cfg"]
+    assert captured_cfg["target"] == "head"
+    assert cfg.attributes["sqlalchemy_url"] == percent_url
+    assert cfg.get_main_option("sqlalchemy.url") is None
+    assert "ssl_context" in cfg.attributes
+    assert cfg.attributes["ssl_context"] is None
+    assert cfg.attributes["is_analytics"] is True
