@@ -1,9 +1,10 @@
-name: document-ia Deployment Artifacts CD (Nix + GHCR)
+name: document-ia Deployment Artifacts CD (Nix + GHCR + Scaleway)
 
 on:
-  push:
-    tags:
-      - "v*"
+  release:
+    types: [released]
+  # TODO(before-merge): remove temporary pull_request trigger once Scaleway CD validation on PR is complete
+  pull_request:
   workflow_dispatch:
 
 permissions: {}
@@ -15,6 +16,7 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   REGISTRY_NAMESPACE: etalab-ia
+  SCW_REGISTRY_ENDPOINT: ${{ vars.SCW_REGISTRY_ENDPOINT }}
 
 jobs:
   build-verify-and-publish:
@@ -57,32 +59,117 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && '0' || '1' }}
+          fetch-depth: ${{ github.event_name == 'release' && '0' || '1' }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Compute image tags
         id: meta
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+          ROLE: ${{ matrix.role }}
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          IMAGE_REPO="${REGISTRY}/${REGISTRY_NAMESPACE}/${{ matrix.artifact }}"
-          LOCAL_TAG="${{ matrix.artifact }}:${GITHUB_SHA}"
-          echo "image_repo=${IMAGE_REPO}" >> "$GITHUB_OUTPUT"
-          echo "local_tag=${LOCAL_TAG}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
 
-          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+          IMAGE_REPO="${REGISTRY}/${REGISTRY_NAMESPACE}/${ARTIFACT}"
+          LOCAL_TAG="${ARTIFACT}:${GITHUB_SHA}"
+          SHOULD_PUSH="false"
+          GHCR_TAGS="${LOCAL_TAG}"
+          PUSH_MODE="none"
+          RELEASE_TAG=""
+          PR_TAG=""
+
+          SEMVER_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
+          PR_NUMBER_RE='^[0-9]+$'
+          SCW_ENDPOINT_RE='^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9._/-]*$'
+
+          if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
+            REF_NAME="${RELEASE_TAG_NAME:-${GITHUB_REF_NAME:-}}"
+            if [[ ! "${REF_NAME}" =~ ${SEMVER_TAG_RE} ]]; then
+              echo "::error::Refusing to publish release tag '${REF_NAME}': tag must match lowercase semver pattern ${SEMVER_TAG_RE}."
+              exit 1
+            fi
+
             git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-            if git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
-              REF_NAME="${GITHUB_REF_NAME}"
-              echo "should_push=true" >> "$GITHUB_OUTPUT"
-              echo "tags=${IMAGE_REPO}:${REF_NAME},${IMAGE_REPO}:sha-${GITHUB_SHA::12},${IMAGE_REPO}:latest" >> "$GITHUB_OUTPUT"
+            if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
+              echo "::error::Refusing to publish release tag '${REF_NAME}' (${GITHUB_SHA}): commit is not an ancestor of origin/main."
+              exit 1
+            fi
+
+            SHOULD_PUSH="true"
+            GHCR_TAGS="${IMAGE_REPO}:${REF_NAME},${IMAGE_REPO}:sha-${GITHUB_SHA:0:12},${IMAGE_REPO}:latest"
+            PUSH_MODE="release"
+            RELEASE_TAG="${REF_NAME}"
+          # TODO(before-merge): remove temporary pull_request push branch once PR validation is complete
+          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            if [[ -n "${PR_HEAD_REPO:-}" && "${PR_HEAD_REPO}" == "${GITHUB_REPOSITORY:-}" && "${PR_NUMBER:-}" =~ ${PR_NUMBER_RE} ]]; then
+              PR_TAG="pr-${PR_NUMBER}-sha-${GITHUB_SHA:0:12}"
+              SHOULD_PUSH="true"
+              GHCR_TAGS="${IMAGE_REPO}:${PR_TAG}"
+              PUSH_MODE="pr"
             else
-              echo "::error::Refusing to publish tag ${GITHUB_REF_NAME} (${GITHUB_SHA}): commit is not on main."
+              SHOULD_PUSH="false"
+              GHCR_TAGS="${LOCAL_TAG}"
+              PUSH_MODE="none"
+              echo "::notice::Registry push is disabled for pull requests originating from forks (dry-run verification only)."
+            fi
+          else
+            SHOULD_PUSH="false"
+            GHCR_TAGS="${LOCAL_TAG}"
+            PUSH_MODE="none"
+          fi
+
+          if [[ "${SHOULD_PUSH}" == "true" && "${ROLE}" != "auto-scaler" ]]; then
+            if [[ -z "${SCW_REGISTRY_ENDPOINT:-}" ]]; then
+              echo "::error::SCW_REGISTRY_ENDPOINT repository variable is required when publishing '${ARTIFACT}' (fail-closed)."
+              exit 1
+            fi
+
+            if [[ ! "${SCW_REGISTRY_ENDPOINT}" =~ ${SCW_ENDPOINT_RE} || "${SCW_REGISTRY_ENDPOINT}" == */ || "${SCW_REGISTRY_ENDPOINT}" == *//* ]]; then
+              echo "::error::SCW_REGISTRY_ENDPOINT is malformed: expected '<registry-host>/<namespace>' without scheme or trailing slash."
+              exit 1
+            fi
+
+            SCW_REGISTRY_HOST="${SCW_REGISTRY_ENDPOINT%%/*}"
+            SCW_SHOULD_PUSH="true"
+            if [[ "${PUSH_MODE}" == "release" ]]; then
+              SCW_TAGS="${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:${RELEASE_TAG},${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:sha-${GITHUB_SHA:0:12}"
+            elif [[ "${PUSH_MODE}" == "pr" ]]; then
+              SCW_TAGS="${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:${PR_TAG}"
+            else
+              echo "::error::Unsupported push mode '${PUSH_MODE}' for Scaleway Container Registry."
               exit 1
             fi
           else
-            echo "should_push=false" >> "$GITHUB_OUTPUT"
-            echo "tags=${LOCAL_TAG}" >> "$GITHUB_OUTPUT"
+            SCW_SHOULD_PUSH="false"
+            SCW_REGISTRY_HOST=""
+            SCW_TAGS=""
+          fi
+
+          {
+            echo "image_repo=${IMAGE_REPO}"
+            echo "local_tag=${LOCAL_TAG}"
+            echo "should_push=${SHOULD_PUSH}"
+            echo "tags=${GHCR_TAGS}"
+            echo "scw_should_push=${SCW_SHOULD_PUSH}"
+            echo "scw_registry_host=${SCW_REGISTRY_HOST}"
+            echo "scw_tags=${SCW_TAGS}"
+            echo "release_tag=${RELEASE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate Scaleway registry credentials
+        if: ${{ steps.meta.outputs.scw_should_push == 'true' }}
+        env:
+          SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SCW_REGISTRY_SECRET_KEY:-}" ]]; then
+            echo "::error::SCW_REGISTRY_SECRET_KEY secret is not configured (fail-closed)."
+            exit 1
           fi
 
       - name: Build Nix-based container image (${{ matrix.artifact }})
@@ -91,14 +178,17 @@ jobs:
           context: .
           file: ${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
+          platforms: linux/amd64
           load: true
           tags: ${{ steps.meta.outputs.local_tag }}
           cache-from: type=gha,scope=nix-docker-${{ matrix.artifact }}
           cache-to: type=gha,mode=max,scope=nix-docker-${{ matrix.artifact }}
 
       - name: Verify Container Hardening (No build tools & read-only app/models)
+        env:
+          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
         run: |
-          docker run --rm --entrypoint bash "${{ steps.meta.outputs.local_tag }}" -euo pipefail -c '
+          docker run --rm --entrypoint bash "${LOCAL_TAG}" -euo pipefail -c '
             if command -v nix >/dev/null 2>&1 || command -v uv >/dev/null 2>&1 || command -v git >/dev/null 2>&1; then
               echo "ERROR: Build tools (nix/uv/git) found in runtime image!" >&2
               exit 1
@@ -118,8 +208,10 @@ jobs:
 
       - name: Negative Integrity Test (Tampered model weights must fail closed)
         if: ${{ matrix.role == 'worker' }}
+        env:
+          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
         run: |
-          docker run --rm --network none --entrypoint bash "${{ steps.meta.outputs.local_tag }}" -euo pipefail -c '
+          docker run --rm --network none --entrypoint bash "${LOCAL_TAG}" -euo pipefail -c '
             cp -R /app/document-ia-worker/.models /tmp/tampered-models
             chmod -R u+w /tmp/tampered-models
             python -c "
@@ -147,6 +239,8 @@ jobs:
 
       - name: Smoke Test (${{ matrix.artifact }})
         env:
+          ROLE: ${{ matrix.role }}
+          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
           API_KEY: smoke-test-api-key
           POSTGRES_DB: document_ia_smoke
           POSTGRES_HOST: localhost
@@ -163,18 +257,16 @@ jobs:
           S3_REGION_NAME: us-east-1
           LOKI_LOGGING_ENABLED: "false"
         run: |
-          ROLE="${{ matrix.role }}"
-          TAG="${{ steps.meta.outputs.local_tag }}"
           WEBHOOK_SECRET_ENCRYPTION_KEY="$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
           export WEBHOOK_SECRET_ENCRYPTION_KEY
 
-          case "$ROLE" in
+          case "${ROLE}" in
             api)
               docker run --rm --network none \
                 -e API_KEY -e POSTGRES_DB -e POSTGRES_HOST -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_PORT \
                 -e REDIS_HOST -e REDIS_PORT -e REDIS_DB -e S3_ENDPOINT_URL -e S3_ACCESS_KEY_ID -e S3_SECRET_ACCESS_KEY \
                 -e S3_BUCKET_NAME -e S3_REGION_NAME -e WEBHOOK_SECRET_ENCRYPTION_KEY -e LOKI_LOGGING_ENABLED \
-                --entrypoint python "$TAG" -c "
+                --entrypoint python "${LOCAL_TAG}" -c "
           import magic
           import gunicorn
           import uvicorn
@@ -193,7 +285,7 @@ jobs:
                 -e POSTGRES_DB -e POSTGRES_HOST -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_PORT \
                 -e REDIS_HOST -e REDIS_PORT -e REDIS_DB -e S3_ENDPOINT_URL -e S3_ACCESS_KEY_ID -e S3_SECRET_ACCESS_KEY \
                 -e S3_BUCKET_NAME -e S3_REGION_NAME -e LOKI_LOGGING_ENABLED \
-                --entrypoint python "$TAG" -c "
+                --entrypoint python "${LOCAL_TAG}" -c "
           from PIL import Image
           from document_ia_worker.core.model_artifacts import verify_all_artifacts
           from document_ia_worker.core.preprocessing.yoloworld_crop import detect_boxes
@@ -216,7 +308,7 @@ jobs:
                 -e POSTGRES_DB -e POSTGRES_HOST -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_PORT \
                 -e REDIS_HOST -e REDIS_PORT -e REDIS_DB -e S3_ENDPOINT_URL -e S3_ACCESS_KEY_ID -e S3_SECRET_ACCESS_KEY \
                 -e S3_BUCKET_NAME -e S3_REGION_NAME -e LOKI_LOGGING_ENABLED \
-                --entrypoint python "$TAG" -c "
+                --entrypoint python "${LOCAL_TAG}" -c "
           from pathlib import Path
           from document_ia_task_scheduler.task.remove_ppi.job import RemovePPI
           assert not Path('/app/document-ia-worker/.models/yolov8m-world.pt').exists()
@@ -229,7 +321,7 @@ jobs:
                 -e POSTGRES_DB -e POSTGRES_HOST -e POSTGRES_USER -e POSTGRES_PASSWORD -e POSTGRES_PORT \
                 -e REDIS_HOST -e REDIS_PORT -e REDIS_DB -e S3_ENDPOINT_URL -e S3_ACCESS_KEY_ID -e S3_SECRET_ACCESS_KEY \
                 -e S3_BUCKET_NAME -e S3_REGION_NAME -e LOKI_LOGGING_ENABLED \
-                --entrypoint python "$TAG" -c "
+                --entrypoint python "${LOCAL_TAG}" -c "
           import importlib.util
           from pathlib import Path
           assert importlib.util.find_spec('document_ia_api') is None, 'document_ia_api must not be installed in replicate-analytics image'
@@ -251,7 +343,7 @@ jobs:
                 -e REDIS_HOST -e REDIS_PORT -e REDIS_DB -e S3_ENDPOINT_URL -e S3_ACCESS_KEY_ID -e S3_SECRET_ACCESS_KEY \
                 -e S3_BUCKET_NAME -e S3_REGION_NAME -e LOKI_LOGGING_ENABLED \
                 -e PROCONNECT_CLIENT_ID=smoke-client -e PROCONNECT_CLIENT_SECRET=smoke-secret \
-                --entrypoint python "$TAG" -c "
+                --entrypoint python "${LOCAL_TAG}" -c "
           import importlib.util
           import streamlit
           from pathlib import Path
@@ -281,7 +373,7 @@ jobs:
             auto-scaler)
               docker run --rm --network none \
                 -e REDIS_HOST -e REDIS_PORT -e REDIS_DB -e LOKI_LOGGING_ENABLED \
-                --entrypoint python "$TAG" -c "
+                --entrypoint python "${LOCAL_TAG}" -c "
           import document_ia_auto_scaler.main as scaler_main
           assert scaler_main is not None
           print('Auto-scaler smoke test OK')
@@ -300,39 +392,85 @@ jobs:
       - name: Push verified image to GHCR (${{ matrix.artifact }})
         if: ${{ steps.meta.outputs.should_push == 'true' }}
         id: push_image
+        env:
+          TAGS_CSV: ${{ steps.meta.outputs.tags }}
+          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
         run: |
-          IFS=',' read -ra TAGS <<< "${{ steps.meta.outputs.tags }}"
+          set -euo pipefail
+          IFS=',' read -ra TAGS <<< "${TAGS_CSV}"
           for tag in "${TAGS[@]}"; do
-            docker tag "${{ steps.meta.outputs.local_tag }}" "$tag"
+            docker tag "${LOCAL_TAG}" "$tag"
             docker push "$tag"
           done
-          REPO_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${TAGS[0]}" || true)"
-          echo "repo_digest=${REPO_DIGEST}" >> "$GITHUB_OUTPUT"
-          echo "published_tags=${{ steps.meta.outputs.tags }}" >> "$GITHUB_OUTPUT"
+          REPO_DIGEST="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${TAGS[0]}" | grep -F "${IMAGE_REPO}@" | head -n 1 || true)"
+          if [[ -z "${REPO_DIGEST}" ]]; then
+            echo "::warning::Unable to extract GHCR RepoDigest for ${TAGS[0]}."
+          fi
+          {
+            echo "repo_digest=${REPO_DIGEST}"
+            echo "published_tags=${TAGS_CSV}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Scaleway Container Registry
+        if: ${{ steps.meta.outputs.scw_should_push == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ steps.meta.outputs.scw_registry_host }}
+          username: nologin
+          password: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
+
+      - name: Push verified image to Scaleway Container Registry (${{ matrix.artifact }})
+        if: ${{ steps.meta.outputs.scw_should_push == 'true' }}
+        id: push_scw_image
+        env:
+          SCW_TAGS_CSV: ${{ steps.meta.outputs.scw_tags }}
+          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra SCW_TAGS <<< "${SCW_TAGS_CSV}"
+          for tag in "${SCW_TAGS[@]}"; do
+            docker tag "${LOCAL_TAG}" "$tag"
+            docker push "$tag"
+          done
+          SCW_REPO_DIGEST="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${SCW_TAGS[0]}" | grep -F "${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}@" | head -n 1 || true)"
+          if [[ -z "${SCW_REPO_DIGEST}" ]]; then
+            echo "::warning::Unable to extract Scaleway RepoDigest for ${SCW_TAGS[0]}."
+          fi
+          {
+            echo "scw_repo_digest=${SCW_REPO_DIGEST}"
+            echo "scw_published_tags=${SCW_TAGS_CSV}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Generate Verifiable Component Inventory & SHA-256 Manifest
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+          ROLE: ${{ matrix.role }}
+          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
+          SHOULD_PUSH: ${{ steps.meta.outputs.should_push }}
+          PUBLISHED_TAGS: ${{ steps.push_image.outputs.published_tags }}
+          REPO_DIGEST: ${{ steps.push_image.outputs.repo_digest }}
+          SCW_SHOULD_PUSH: ${{ steps.meta.outputs.scw_should_push }}
+          SCW_PUBLISHED_TAGS: ${{ steps.push_scw_image.outputs.scw_published_tags }}
+          SCW_REPO_DIGEST: ${{ steps.push_scw_image.outputs.scw_repo_digest }}
         run: |
+          set -euo pipefail
           mkdir -p dist/inventory
-          TAG="${{ steps.meta.outputs.local_tag }}"
-          ARTIFACT="${{ matrix.artifact }}"
+          TAG="${LOCAL_TAG}"
           IMAGE_ID="$(docker image inspect --format='{{.Id}}' "$TAG")"
           FLAKE_LOCK_SHA256="$(sha256sum flake.lock | awk '{print $1}')"
           UV_LOCK_SHA256="$(sha256sum uv.lock | awk '{print $1}')"
           PYTHON_VERSION="$(docker run --rm --entrypoint python "$TAG" --version)"
           NIX_CLOSURES="$(docker run --rm --entrypoint bash "$TAG" -c 'readlink -f /nix-env')"
 
-          if [[ "${{ matrix.role }}" == "worker" ]]; then
+          if [[ "${ROLE}" == "worker" ]]; then
             MODELS_JSON="$(docker run --rm --entrypoint python "$TAG" -m document_ia_worker.core.model_artifacts --print-inventory)"
           else
             MODELS_JSON="null"
           fi
 
-          ARTIFACT="${ARTIFACT}" \
-            ROLE="${{ matrix.role }}" \
-            IMAGE_ID="${IMAGE_ID}" \
-            SHOULD_PUSH="${{ steps.meta.outputs.should_push }}" \
-            PUBLISHED_TAGS="${{ steps.push_image.outputs.published_tags }}" \
-            REPO_DIGEST="${{ steps.push_image.outputs.repo_digest }}" \
+          IMAGE_ID="${IMAGE_ID}" \
             PYTHON_VERSION="${PYTHON_VERSION}" \
             NIX_CLOSURES="${NIX_CLOSURES}" \
             FLAKE_LOCK_SHA256="${FLAKE_LOCK_SHA256}" \
@@ -347,6 +485,15 @@ jobs:
           published_tags = [t for t in raw_tags.split(",") if t] if should_push and raw_tags else []
           repo_digest = os.environ.get("REPO_DIGEST", "").strip() or None
 
+          scw_should_push = os.environ.get("SCW_SHOULD_PUSH") == "true"
+          raw_scw_tags = os.environ.get("SCW_PUBLISHED_TAGS", "").strip()
+          scw_published_tags = (
+              [t for t in raw_scw_tags.split(",") if t]
+              if scw_should_push and raw_scw_tags
+              else []
+          )
+          scw_repo_digest = os.environ.get("SCW_REPO_DIGEST", "").strip() or None
+
           inventory = {
               "artifact": os.environ["ARTIFACT"],
               "role": os.environ["ROLE"],
@@ -354,6 +501,8 @@ jobs:
               "image_id": os.environ["IMAGE_ID"],
               "published_tags": published_tags,
               "repo_digest": repo_digest if should_push else None,
+              "scw_published_tags": scw_published_tags,
+              "scw_repo_digest": scw_repo_digest if scw_should_push else None,
               "python_version": os.environ["PYTHON_VERSION"],
               "nix_runtime_store_path": os.environ["NIX_CLOSURES"],
               "flake_lock_sha256": os.environ["FLAKE_LOCK_SHA256"],
@@ -370,12 +519,18 @@ jobs:
             echo "- **Python Version**: \`${PYTHON_VERSION}\`"
             echo "- **\`flake.lock\` SHA-256**: \`${FLAKE_LOCK_SHA256}\`"
             echo "- **\`uv.lock\` SHA-256**: \`${UV_LOCK_SHA256}\`"
-            if [[ "${{ matrix.role }}" == "worker" ]]; then
+            if [[ "${ROLE}" == "worker" ]]; then
               echo "- **Verified AI/OCR Models**: \`yolov8m-world.pt\`, \`ViT-B-32.pt\`, \`qrdet-s.pt\`, \`fra.traineddata\`"
             fi
-            if [[ "${{ steps.meta.outputs.should_push }}" == "true" ]]; then
-              echo "- **Published GHCR Tags**: \`${{ steps.push_image.outputs.published_tags }}\`"
-              echo "- **Published GHCR Digest**: \`${{ steps.push_image.outputs.repo_digest }}\`"
+            if [[ "${SHOULD_PUSH}" == "true" ]]; then
+              echo "- **Published GHCR Tags**: \`${PUBLISHED_TAGS:-}\`"
+              echo "- **Published GHCR Digest**: \`${REPO_DIGEST:-unavailable}\`"
+            fi
+            if [[ "${SCW_SHOULD_PUSH}" == "true" ]]; then
+              echo "- **Published Scaleway Tags**: \`${SCW_PUBLISHED_TAGS:-}\`"
+              echo "- **Published Scaleway Digest**: \`${SCW_REPO_DIGEST:-unavailable}\`"
+            elif [[ "${SHOULD_PUSH}" == "true" && "${ROLE}" == "auto-scaler" ]]; then
+              echo "- **Scaleway Container Registry**: Skipped (replaced by KEDA on Scaleway Kapsule)"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -385,3 +540,227 @@ jobs:
           name: inventory-${{ matrix.artifact }}
           path: dist/inventory/${{ matrix.artifact }}-inventory.json
           retention-days: 30
+
+  update-release-notes:
+    name: Update GitHub Release with Image Digests
+    needs: [build-verify-and-publish]
+    if: ${{ github.event_name == 'release' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download component inventory artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: inventory-*
+          path: dist/inventory
+          merge-multiple: true
+
+      - name: Update GitHub Release notes and attach consolidated inventory
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          EXPECTED_COMPONENTS = (
+              "document-ia-api",
+              "document-ia-worker",
+              "document-ia-remove-ppi",
+              "document-ia-replicate-analytics",
+              "document-ia-evals",
+              "document-ia-auto-scaler",
+          )
+          START_MARKER = "<!-- document-ia-cd-images:start -->"
+          END_MARKER = "<!-- document-ia-cd-images:end -->"
+          SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$")
+
+          release_tag = os.environ.get("RELEASE_TAG", "").strip()
+          git_sha = os.environ.get("GITHUB_SHA", "").strip()
+
+          if not release_tag or not SEMVER_TAG_RE.match(release_tag):
+              print(
+                  f"::error::Invalid or missing RELEASE_TAG '{release_tag}'.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          inventory_dir = Path("dist/inventory")
+          inventories: dict[str, dict[str, object]] = {}
+          for path in sorted(inventory_dir.glob("*-inventory.json")):
+              data = json.loads(path.read_text(encoding="utf-8"))
+              if not isinstance(data, dict):
+                  print(
+                      f"::error::Invalid inventory payload in '{path.name}': expected JSON object.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if git_sha and data.get("git_sha") != git_sha:
+                  print(
+                      f"::error::Inventory '{path.name}' git_sha mismatch: expected '{git_sha}', got '{data.get('git_sha')}'.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              artifact = data.get("artifact")
+              if isinstance(artifact, str):
+                  inventories[artifact] = data
+
+          missing = [name for name in EXPECTED_COMPONENTS if name not in inventories]
+          if missing:
+              print(
+                  f"::error::Missing required component inventories: {', '.join(missing)}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          ordered_components = [inventories[name] for name in EXPECTED_COMPONENTS]
+
+          consolidated = {
+              "release_tag": release_tag,
+              "git_sha": git_sha,
+              "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "components": ordered_components,
+          }
+          consolidated_path = Path("dist/release-images-inventory.json")
+          consolidated_path.parent.mkdir(parents=True, exist_ok=True)
+          consolidated_path.write_text(
+              json.dumps(consolidated, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+
+
+          def _md_code(value: str) -> str:
+              sanitized = (
+                  value.replace("\r", " ")
+                  .replace("\n", " ")
+                  .replace("`", "'")
+                  .replace("|", "\\|")
+              )
+              return f"`{sanitized}`"
+
+
+          def _extract_short_tags(tags: object) -> str:
+              if not isinstance(tags, list) or not tags:
+                  return "*None*"
+              short = [str(tag).rsplit(":", 1)[-1] for tag in tags]
+              return ", ".join(_md_code(t) for t in short)
+
+
+          lines: list[str] = [
+              START_MARKER,
+              f"## Container Images & Verifiable Digests (`{release_tag}`)",
+              "",
+              "| Component | Role | Tags | Scaleway Digest (Kapsule) | GHCR Digest |",
+              "| :--- | :--- | :--- | :--- | :--- |",
+          ]
+
+          for item in ordered_components:
+              artifact = str(item["artifact"])
+              role = str(item["role"])
+              scw_tags = item.get("scw_published_tags")
+              ghcr_tags = item.get("published_tags")
+              display_tags = _extract_short_tags(scw_tags if scw_tags else ghcr_tags)
+
+              scw_digest_raw = item.get("scw_repo_digest")
+              if role == "auto-scaler":
+                  scw_cell = "*N/A (replaced by KEDA)*"
+              elif isinstance(scw_digest_raw, str) and scw_digest_raw.strip():
+                  scw_cell = _md_code(scw_digest_raw.strip())
+              else:
+                  scw_cell = "*Unavailable*"
+
+              ghcr_digest_raw = item.get("repo_digest")
+              if isinstance(ghcr_digest_raw, str) and ghcr_digest_raw.strip():
+                  ghcr_cell = _md_code(ghcr_digest_raw.strip())
+              else:
+                  ghcr_cell = "*Unavailable*"
+
+              lines.append(
+                  f"| {_md_code(artifact)} | {_md_code(role)} | {display_tags} | {scw_cell} | {ghcr_cell} |"
+              )
+
+          lines.extend(
+              [
+                  "",
+                  "> **Note**: GHCR also publishes the `:latest` tag for all 6 components. Scaleway Container Registry intentionally excludes `:latest` and `document-ia-auto-scaler` (replaced by KEDA on Scaleway Kapsule).",
+                  "",
+                  "<details>",
+                  "<summary>Build & Supply Chain Manifest (`flake.lock` / `uv.lock` / Image IDs)</summary>",
+                  "",
+                  "| Component | Image ID | `flake.lock` SHA-256 | `uv.lock` SHA-256 | Nix Runtime Store Path |",
+                  "| :--- | :--- | :--- | :--- | :--- |",
+              ]
+          )
+
+          for item in ordered_components:
+              artifact = str(item["artifact"])
+              image_id = str(item.get("image_id", ""))
+              flake_sha = str(item.get("flake_lock_sha256", ""))
+              uv_sha = str(item.get("uv_lock_sha256", ""))
+              nix_path = str(item.get("nix_runtime_store_path", ""))
+              lines.append(
+                  f"| {_md_code(artifact)} | {_md_code(image_id)} | {_md_code(flake_sha)} | {_md_code(uv_sha)} | {_md_code(nix_path)} |"
+              )
+
+          lines.extend(["", "</details>", END_MARKER])
+          section_block = "\n".join(lines)
+
+          view_proc = subprocess.run(
+              ["gh", "release", "view", release_tag, "--json", "body"],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          body_payload = json.loads(view_proc.stdout or "{}")
+          current_body = (body_payload.get("body") if isinstance(body_payload, dict) else None) or ""
+
+          start_idx = current_body.find(START_MARKER)
+          end_idx = current_body.find(END_MARKER)
+          if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
+              updated_body = (
+                  current_body[:start_idx]
+                  + section_block
+                  + current_body[end_idx + len(END_MARKER) :]
+              )
+              if not updated_body.endswith("\n"):
+                  updated_body += "\n"
+          elif current_body.strip():
+              updated_body = current_body.rstrip() + "\n\n" + section_block + "\n"
+          else:
+              updated_body = section_block + "\n"
+
+          body_path = Path("dist/release-body.md")
+          body_path.write_text(updated_body, encoding="utf-8")
+
+          subprocess.run(
+              ["gh", "release", "edit", release_tag, "--notes-file", str(body_path)],
+              check=True,
+          )
+          subprocess.run(
+              [
+                  "gh",
+                  "release",
+                  "upload",
+                  release_tag,
+                  str(consolidated_path),
+                  "--clobber",
+              ],
+              check=True,
+          )
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as summary_file:
+                  summary_file.write(section_block + "\n")
+          PY
