@@ -7,6 +7,7 @@ from document_ia_infra.data.database import DatabaseManager
 from document_ia_infra.data.event.dto.anonymization_enum import AnonymizationStatus
 from document_ia_infra.data.event.entity.event_entity import EventEntity
 from document_ia_infra.data.event.repository.event import EventRepository
+from document_ia_infra.data.migration_service import migration_service
 from document_ia_infra.data.organization.entity.organization import OrganizationEntity
 from document_ia_infra.data.organization.repository.organization_repository import (
     OrganizationRepository,
@@ -22,6 +23,8 @@ logger = logging.getLogger(__name__)
 class ReplicateAnalytics(BaseScheduledJob):
     """Replicate data from the main database to the analytics database.
 
+    - schema migrations: applied idempotently to the analytics database before
+      replication via ``migration_service.auto_migrate_analytics()``.
     - organization: full, idempotent replication (upsert), no anonymization.
     - event_store: incremental replication from the cursor on the
       destination (``created_at >= replication_cursor``). Rows already replicated are
@@ -32,16 +35,23 @@ class ReplicateAnalytics(BaseScheduledJob):
         return "ReplicateAnalytics"
 
     async def _internal_execute(self) -> None:
-        # The analytics schema is owned by Alembic (applied by the API on
-        # startup via migration_service.auto_migrate_analytics), so the tables
-        # are expected to already exist here.
+        if not replicate_analytics_settings.is_configured():
+            logger.info(
+                "Analytics database not configured (ANALYTICS_*), skipping replication."
+            )
+            return
+
+        # The analytics schema is owned and migrated idempotently by this job
+        # via migration_service.auto_migrate_analytics() before replication.
         source_manager = DatabaseManager()
         dest_manager = DatabaseManager(db_settings=replicate_analytics_settings)
         try:
+            await migration_service.auto_migrate_analytics(
+                db_settings=replicate_analytics_settings,
+                db_manager=dest_manager,
+            )
             await self._replicate_organizations(source_manager, dest_manager)
             await self._replicate_events(source_manager, dest_manager)
-        except Exception as e:
-            logger.error(f"Error while replicating data: {e}")
         finally:
             await dest_manager.dispose_async()
             await source_manager.dispose_async()

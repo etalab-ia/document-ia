@@ -107,18 +107,17 @@ OpenAPI documentation:
 
 ## Database migrations
 
+Alembic configuration and migration scripts are shared in `document-ia-infra/` (`document-ia-infra/alembic.ini` and `document-ia-infra/alembic/`).
+
 ```bash
 cd document-ia-api
-uv run alembic upgrade head
-uv run alembic downgrade -1
+uv run alembic -c ../document-ia-infra/alembic.ini upgrade head
+uv run alembic -c ../document-ia-infra/alembic.ini downgrade -1
 ```
 
-Analytics note:
-- On startup, the API runs both:
-  - `auto_migrate()` for the main database,
-  - `auto_migrate_analytics()` for the analytics database when `ANALYTICS_*` is configured.
-- If `ANALYTICS_*` is missing, analytics migration is skipped (explicit log message).
-- Operationally, in PaaS environments, ensure the API starts at least once with valid `ANALYTICS_*` before enabling the worker replication schedule.
+Startup migration note:
+- On startup, the API runs `auto_migrate()` for the **main operational database only** and does not require any `ANALYTICS_*` variables.
+- Analytics schema migrations (`auto_migrate_analytics()`) are owned and executed by the `replicate_analytics` scheduled job in `document-ia-worker` (see [docs/ANALYTICS_MIGRATION_AND_REPLICATION.md](../docs/ANALYTICS_MIGRATION_AND_REPLICATION.md)).
 
 ## Quality and tests
 

@@ -401,19 +401,19 @@ Environment variables:
 - Task tuning:
   - `ANALYTICS_EVENT_BATCH_SIZE` (default: `5000`)
 
-### PaaS rollout (Heroku / Coolify / Scalingo)
+### PaaS & Kubernetes rollout (Scaleway / Scalingo)
 
 Recommended rollout checklist:
-- Provision a dedicated analytics PostgreSQL database.
-- Set `ANALYTICS_*` variables on both API and worker apps.
-- Configure the `UV_NO_EDITABLE=1` environment variable to ensure local dependencies are installed in non-editable mode.
-- Ensure the scheduler process is enabled for `cron.json` jobs.
-- Start/restart API first so analytics migrations are applied.
-- Confirm worker logs show `ReplicateAnalytics` execution and replicated counts.
+- Provision a dedicated analytics PostgreSQL database/schema (on PostgreSQL 16 with least-privilege roles, pre-create the target `ANALYTICS_POSTGRES_SCHEMA` and grant `USAGE, CREATE` on that schema to the analytics user).
+- Set `ANALYTICS_*` variables **only** on the `replicate_analytics` job/worker (not on `document-ia-api`).
+- Configure `UV_NO_EDITABLE=1` so `document-ia-infra` (and its bundled Alembic scripts) is installed in non-editable mode.
+- Ensure the scheduler/CronJob is enabled for `replicate_analytics`.
+- Confirm job logs show `auto_migrate_analytics()` followed by `ReplicateAnalytics` replicated counts.
 
 Important:
-- Analytics schema is managed by API Alembic startup migration.
-- Without `ANALYTICS_*`, analytics migration is skipped and replication must not be enabled.
+- Analytics schema migrations are executed automatically by `ReplicateAnalytics` (`migration_service.auto_migrate_analytics()`) before replicating data (see [docs/ANALYTICS_MIGRATION_AND_REPLICATION.md](../docs/ANALYTICS_MIGRATION_AND_REPLICATION.md)).
+- Without `ANALYTICS_*`, `ReplicateAnalytics` logs an informational message and exits cleanly without running migrations or replication.
+- Any migration or replication failure propagates out of the job with a non-zero exit code so Kubernetes marks the CronJob run as `Failed`.
 
 ---
 

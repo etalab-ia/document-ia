@@ -161,7 +161,8 @@ Start here depending on what you need:
 |---|---|
 | API setup, environment variables, initial admin API key (`DOCUMENT_IA_API_KEY`), run commands | [document-ia-api/README.md](./document-ia-api/README.md) |
 | API architecture, routes, auth, error handling, workflow docs | [document-ia-api/docs/API_SUMMARY.md](./document-ia-api/docs/API_SUMMARY.md) |
-| Database migration workflow | [document-ia-api/alembic/README.md](./document-ia-api/alembic/README.md) |
+| Database migration workflow | [document-ia-infra/alembic/README.md](./document-ia-infra/alembic/README.md) |
+| Analytics migration & replication architecture | [docs/ANALYTICS_MIGRATION_AND_REPLICATION.md](./docs/ANALYTICS_MIGRATION_AND_REPLICATION.md) |
 | Bruno API collection | [document-ia-api/bruno-api/README.md](./document-ia-api/bruno-api/README.md) |
 | API test organization | [document-ia-api/tests/README.md](./document-ia-api/tests/README.md) |
 | Worker execution flow, retries, DLQ, scheduler | [document-ia-worker/README.md](./document-ia-worker/README.md) |

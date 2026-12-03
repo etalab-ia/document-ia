@@ -1,4 +1,5 @@
 from logging.config import fileConfig
+from typing import Any
 
 from alembic import context
 from sqlalchemy import pool
@@ -41,13 +42,16 @@ def run_migrations_offline() -> None:
 async def run_migrations_online() -> None:
     connectable = config.attributes.get("connection", None)
     schema = config.attributes.get("schema", None)
+    ssl_context = config.attributes.get("ssl_context", None)
     if connectable is not None:
         async with connectable:
             await connectable.run_sync(do_run_migrations)
     else:
-        connect_args = {}
+        connect_args: dict[str, Any] = {}
         if schema:
             connect_args["server_settings"] = {"search_path": f"{schema}, public"}
+        if ssl_context is not None:
+            connect_args["ssl"] = ssl_context
         # If no connection is provided in config, we create one
         connectable = create_async_engine(
             get_url(),

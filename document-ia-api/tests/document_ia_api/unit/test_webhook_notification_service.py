@@ -491,9 +491,13 @@ async def test_api_lifespan_wires_webhook_consumer_and_cleans_up_resources(
     monkeypatch.setattr(
         api_main.database_service, "check_database_connectivity", AsyncMock()
     )
-    monkeypatch.setattr(api_main.migration_service, "auto_migrate", AsyncMock())
+    auto_migrate_mock = AsyncMock()
+    auto_migrate_analytics_mock = AsyncMock()
+    monkeypatch.setattr(api_main.migration_service, "auto_migrate", auto_migrate_mock)
     monkeypatch.setattr(
-        api_main.migration_service, "auto_migrate_analytics", AsyncMock()
+        api_main.migration_service,
+        "auto_migrate_analytics",
+        auto_migrate_analytics_mock,
     )
     monkeypatch.setattr(api_main, "AsyncIoConsumer", FakeConsumer)
     monkeypatch.setattr(
@@ -520,6 +524,8 @@ async def test_api_lifespan_wires_webhook_consumer_and_cleans_up_resources(
 
     assert created_consumers[0].stopped is True
     assert bound_events[-1] is None
+    auto_migrate_mock.assert_awaited_once()
+    auto_migrate_analytics_mock.assert_not_called()
     aclose_mock.assert_awaited_once()
     redis_close_mock.assert_awaited_once()
     db_dispose_mock.assert_awaited_once()

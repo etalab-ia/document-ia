@@ -1,6 +1,6 @@
 # Database Migrations with Alembic
 
-This directory contains the Alembic configuration and migration files for the Document IA API.
+This directory contains the shared Alembic configuration and migration files for Document IA (used by `document-ia-api` for the main database and by `document-ia-worker`'s `replicate_analytics` job for the analytics database).
 
 ## Overview
 
@@ -20,24 +20,28 @@ The Alembic configuration is set up to work with our existing database setup:
 
 You can also use Alembic commands directly:
 
+Run main-database Alembic CLI commands from `document-ia-api` (so `document_ia_api` is available for the initial seed migration `4f4ecb83db27`) pointing to `../document-ia-infra/alembic.ini`:
+
 ```bash
+cd document-ia-api
+
 # Apply all pending migrations
-uv run alembic upgrade head
+uv run alembic -c ../document-ia-infra/alembic.ini upgrade head
 
 # Create a new migration (auto-generate from model changes)
-uv run alembic revision --autogenerate -m "Description of changes"
+uv run alembic -c ../document-ia-infra/alembic.ini revision --autogenerate -m "Description of changes"
 
 # Show current migration status
-uv run alembic current
+uv run alembic -c ../document-ia-infra/alembic.ini current
 
 # Show migration history
-uv run alembic history
+uv run alembic -c ../document-ia-infra/alembic.ini history
 
 # Downgrade to previous migration
-uv run alembic downgrade -1
+uv run alembic -c ../document-ia-infra/alembic.ini downgrade -1
 
 # Dry run a migration for dev purposes
-uv run alembic upgrade head --sql > migration.sql
+uv run alembic -c ../document-ia-infra/alembic.ini upgrade head --sql > migration.sql
 ```
 
 ## Migration Workflow
