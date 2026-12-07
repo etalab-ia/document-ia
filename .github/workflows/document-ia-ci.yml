@@ -144,6 +144,24 @@ jobs:
           cd ${{ matrix.project }}
           uv run ruff format --check src
 
+      - name: Ruff - Lint CD & registry scripts
+        if: ${{ matrix.name == 'infra' }}
+        run: |
+          cd document-ia-infra
+          uv run ruff check ../scripts/prune_scw_registry.py ../scripts/cd_workflow_tools.py
+
+      - name: Ruff - Check formatting of CD & registry scripts
+        if: ${{ matrix.name == 'infra' }}
+        run: |
+          cd document-ia-infra
+          uv run ruff format --check ../scripts/prune_scw_registry.py ../scripts/cd_workflow_tools.py
+
+      - name: Pyright - Type check CD & registry scripts
+        if: ${{ matrix.name == 'infra' }}
+        run: |
+          cd document-ia-infra
+          uv run pyright ../scripts/prune_scw_registry.py ../scripts/cd_workflow_tools.py
+
       - name: Start PostgreSQL
         if: ${{ matrix.needs_docker_stack == true }}
         run: |

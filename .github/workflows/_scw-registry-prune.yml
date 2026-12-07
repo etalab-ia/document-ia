@@ -1,0 +1,118 @@
+name: Reusable Scaleway Container Registry Prune
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "Pruning mode (staging, pr-closed, or ttl)"
+        type: string
+        required: true
+      keep_staging:
+        description: "Number of most recent staging-* tags to retain per image"
+        type: number
+        required: false
+        default: 2
+      pr_number:
+        description: "Pull request number to prune (required when mode is pr-closed)"
+        type: string
+        required: false
+        default: ""
+      pr_max_age_days:
+        description: "Maximum age in days for pr-* tags when mode is ttl"
+        type: number
+        required: false
+        default: 7
+      dry_run:
+        description: "Simulate pruning without issuing DELETE requests"
+        type: boolean
+        required: false
+        default: false
+      scw_registry_endpoint:
+        description: "Scaleway Container Registry endpoint (rg.<region>.scw.cloud/<namespace>)"
+        type: string
+        required: true
+      script_ref:
+        description: "Trusted git ref to check out scripts/prune_scw_registry.py from"
+        type: string
+        required: false
+        default: ""
+    secrets:
+      SCW_REGISTRY_SECRET_KEY:
+        description: "Scaleway secret key with Container Registry delete permissions"
+        required: true
+
+permissions: {}
+
+jobs:
+  prune:
+    name: Prune Scaleway Registry (${{ inputs.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Sparse checkout prune script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.script_ref || github.event.repository.default_branch }}
+          sparse-checkout: scripts/prune_scw_registry.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Run Scaleway Container Registry prune
+        env:
+          MODE: ${{ inputs.mode }}
+          KEEP_STAGING: ${{ inputs.keep_staging }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PR_MAX_AGE_DAYS: ${{ inputs.pr_max_age_days }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SCW_REGISTRY_ENDPOINT: ${{ inputs.scw_registry_endpoint }}
+          SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${SCW_REGISTRY_ENDPOINT:-}" ]]; then
+            echo "::error::SCW_REGISTRY_ENDPOINT is required (fail-closed)."
+            exit 1
+          fi
+          if [[ -z "${SCW_REGISTRY_SECRET_KEY:-}" ]]; then
+            echo "::error::SCW_REGISTRY_SECRET_KEY secret is not configured (fail-closed)."
+            exit 1
+          fi
+
+          SUMMARY_FILE="scw-prune-summary.md"
+          ARGS=(
+            "--mode" "${MODE}"
+            "--endpoint" "${SCW_REGISTRY_ENDPOINT}"
+            "--summary-output" "${SUMMARY_FILE}"
+          )
+
+          case "${MODE}" in
+            staging)
+              ARGS+=("--keep-staging" "${KEEP_STAGING}")
+              ;;
+            pr-closed)
+              if [[ -z "${PR_NUMBER:-}" ]]; then
+                echo "::error::pr_number input is required when mode is 'pr-closed'."
+                exit 1
+              fi
+              ARGS+=("--pr-number" "${PR_NUMBER}")
+              ;;
+            ttl)
+              ARGS+=("--pr-max-age-days" "${PR_MAX_AGE_DAYS}" "--keep-staging" "${KEEP_STAGING}")
+              ;;
+            *)
+              echo "::error::Unsupported prune mode '${MODE}'."
+              exit 1
+              ;;
+          esac
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            ARGS+=("--dry-run")
+          fi
+
+          python3 scripts/prune_scw_registry.py "${ARGS[@]}"
+
+          if [[ -f "${SUMMARY_FILE}" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            cat "${SUMMARY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+          fi

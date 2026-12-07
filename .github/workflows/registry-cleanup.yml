@@ -1,0 +1,49 @@
+name: Scaleway Container Registry Cleanup
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: "0 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Simulation sans suppression"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'scheduled' }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup-pr:
+    name: Cleanup closed PR tags
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_scw-registry-prune.yml
+    with:
+      mode: pr-closed
+      pr_number: ${{ format('{0}', github.event.pull_request.number) }}
+      dry_run: false
+      scw_registry_endpoint: ${{ vars.SCW_REGISTRY_ENDPOINT }}
+    secrets:
+      SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
+
+  cleanup-scheduled:
+    name: Scheduled TTL & staging retention cleanup
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_scw-registry-prune.yml
+    with:
+      mode: ttl
+      pr_max_age_days: 7
+      keep_staging: 2
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+      scw_registry_endpoint: ${{ vars.SCW_REGISTRY_ENDPOINT }}
+    secrets:
+      SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
