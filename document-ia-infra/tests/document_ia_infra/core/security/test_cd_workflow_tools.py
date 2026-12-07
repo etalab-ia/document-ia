@@ -154,8 +154,18 @@ def test_plan_push_sandbox_and_develop_4_core_images(
         GITHUB_REF=f"refs/heads/{branch}",
         GITHUB_REF_NAME=branch,
         GITHUB_REF_TYPE="branch",
+        GH_TOKEN="ghs_test_token",
     )
-    plan = cd_mod.compute_plan(env)
+    with patch.object(cd_mod, "verify_ci_checks_passed") as mock_verify_ci:
+        plan = cd_mod.compute_plan(env)
+    if branch == "develop":
+        mock_verify_ci.assert_called_once_with(
+            repository="etalab-ia/document-ia",
+            commit_sha=TEST_SHA,
+            gh_token="ghs_test_token",
+        )
+    else:
+        mock_verify_ci.assert_not_called()
     items = plan.matrix["include"]
     assert len(items) == 4
     assert plan.environment == expected_env
@@ -693,8 +703,15 @@ def test_plan_pull_request_build_preview_internal_repo(cd_mod: Any) -> None:
         PR_NUMBER="307",
         PR_HEAD_REPO="etalab-ia/document-ia",
         PR_HEAD_SHA=head_sha,
+        GH_TOKEN="ghs_pr_token",
     )
-    plan = cd_mod.compute_plan(env)
+    with patch.object(cd_mod, "verify_ci_checks_passed") as mock_verify_ci:
+        plan = cd_mod.compute_plan(env)
+    mock_verify_ci.assert_called_once_with(
+        repository="etalab-ia/document-ia",
+        commit_sha=head_sha,
+        gh_token="ghs_pr_token",
+    )
     items = plan.matrix["include"]
     assert len(items) == 4
     assert plan.environment == "pr-307"
@@ -713,7 +730,7 @@ def test_plan_pull_request_build_preview_internal_repo(cd_mod: Any) -> None:
             f"{TEST_SCW_ENDPOINT}/{item['artifact']}:pr-307-{head_sha[:7]}"
         )
 
-    # When PR_HEAD_SHA is omitted, falls back to GITHUB_SHA[:7]
+    # When PR_HEAD_SHA is omitted, falls back to GITHUB_SHA
     env_no_head_sha = _base_env(
         GITHUB_EVENT_NAME="pull_request",
         GITHUB_REF="refs/pull/307/merge",
@@ -721,8 +738,15 @@ def test_plan_pull_request_build_preview_internal_repo(cd_mod: Any) -> None:
         PR_NUMBER="307",
         PR_HEAD_REPO="etalab-ia/document-ia",
         PR_HEAD_SHA="",
+        GH_TOKEN="ghs_pr_token",
     )
-    fallback_plan = cd_mod.compute_plan(env_no_head_sha)
+    with patch.object(cd_mod, "verify_ci_checks_passed") as mock_verify_ci_fallback:
+        fallback_plan = cd_mod.compute_plan(env_no_head_sha)
+    mock_verify_ci_fallback.assert_called_once_with(
+        repository="etalab-ia/document-ia",
+        commit_sha=TEST_SHA,
+        gh_token="ghs_pr_token",
+    )
     assert all(
         item["scw_tags"].endswith(f":pr-307-{TEST_SHA[:7]}")
         for item in fallback_plan.matrix["include"]
@@ -1078,7 +1102,11 @@ def test_cd_workflow_pull_request_preview_label_guardrails() -> None:
     finalize_if = str(finalize_job.get("if", ""))
     assert "always()" in finalize_if
     assert "github.event_name == 'pull_request'" in finalize_if
-    assert "needs.plan.result == 'success'" in finalize_if
+    assert "github.event.label.name == 'build-preview'" in finalize_if
+    assert (
+        "github.event.pull_request.head.repo.full_name == github.repository"
+        in finalize_if
+    )
 
     finalize_steps = finalize_job.get("steps", [])
     assert len(finalize_steps) == 4
@@ -1104,30 +1132,219 @@ def test_cd_workflow_pull_request_preview_label_guardrails() -> None:
     assert "--remove-label" in str(remove_step.get("run", ""))
 
 
-def test_cd_workflow_gates_builds_on_reusable_ci_workflow() -> None:
-    """Verify document-ia-ci.yml is reusable via workflow_call and gates CD builds."""
+def test_cd_workflow_plan_has_checks_read_and_no_duplicate_ci_job() -> None:
+    """Verify plan has checks: read, CI is not re-run via workflow_call, and build depends only on plan."""
     ci_path = WORKFLOWS_DIR / "document-ia-ci.yml"
     ci_data = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
     assert isinstance(ci_data, dict)
     ci_triggers = ci_data.get("on") if "on" in ci_data else ci_data.get(True)
     assert isinstance(ci_triggers, dict)
-    assert "workflow_call" in ci_triggers
+    assert "workflow_call" not in ci_triggers
+    assert ci_data["concurrency"]["group"] == "${{ github.workflow }}-${{ github.ref }}"
 
     cd_path = WORKFLOWS_DIR / "document-ia-cd.yml"
     cd_data = yaml.safe_load(cd_path.read_text(encoding="utf-8"))
     assert isinstance(cd_data, dict)
     jobs = cd_data["jobs"]
 
-    assert "ci" in jobs
-    ci_job = jobs["ci"]
-    assert ci_job.get("uses") == "./.github/workflows/document-ia-ci.yml"
-    assert ci_job.get("needs") == ["plan"]
-    assert ci_job.get("permissions") == {"contents": "read"}
-    assert ci_job.get("secrets") == "inherit"
+    assert "ci" not in jobs
+    for job in jobs.values():
+        assert job.get("uses") != "./.github/workflows/document-ia-ci.yml"
+
+    plan_job = jobs["plan"]
+    assert plan_job.get("timeout-minutes") == 20
+    assert plan_job.get("permissions") == {
+        "contents": "read",
+        "pull-requests": "read",
+        "checks": "read",
+    }
 
     build_job = jobs["build-verify-and-publish"]
-    assert build_job.get("needs") == ["plan", "ci"]
+    assert build_job.get("needs") == ["plan"]
 
-    # Anti-regression: reusable workflow concurrency group must differ from caller
-    # (github.workflow evaluates to the caller workflow name inside workflow_call).
-    assert ci_data["concurrency"]["group"] != cd_data["concurrency"]["group"]
+
+def _make_required_check_runs(
+    cd_mod: Any,
+    *,
+    overrides: dict[str, tuple[str, str | None]] | None = None,
+    start_id: int = 100,
+) -> list[dict[str, Any]]:
+    overrides = overrides or {}
+    runs: list[dict[str, Any]] = []
+    for idx, name in enumerate(cd_mod.REQUIRED_CI_CHECK_NAMES):
+        status, conclusion = overrides.get(name, ("completed", "success"))
+        runs.append(
+            {
+                "id": start_id + idx,
+                "name": name,
+                "status": status,
+                "conclusion": conclusion,
+            }
+        )
+    return runs
+
+
+def test_verify_ci_checks_passed_all_success_immediate(cd_mod: Any) -> None:
+    payload = {
+        "total_count": len(cd_mod.REQUIRED_CI_CHECK_NAMES),
+        "check_runs": _make_required_check_runs(cd_mod),
+    }
+    with (
+        patch(
+            "urllib.request.urlopen", return_value=_FakeHTTPResponse(payload)
+        ) as mock_urlopen,
+        patch("time.sleep") as mock_sleep,
+    ):
+        cd_mod.verify_ci_checks_passed(
+            "etalab-ia/document-ia", TEST_SHA, "ghs_secret_token"
+        )
+
+    assert mock_urlopen.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_verify_ci_checks_passed_fails_fast_on_failure_without_sleep(
+    cd_mod: Any,
+) -> None:
+    payload = {
+        "total_count": len(cd_mod.REQUIRED_CI_CHECK_NAMES),
+        "check_runs": _make_required_check_runs(
+            cd_mod,
+            overrides={
+                "Ruff lint and Pytest (worker)": ("completed", "failure"),
+                "Ruff lint and Pytest (api)": ("in_progress", None),
+            },
+        ),
+    }
+    with (
+        patch(
+            "urllib.request.urlopen", return_value=_FakeHTTPResponse(payload)
+        ) as mock_urlopen,
+        patch("time.sleep") as mock_sleep,
+    ):
+        with pytest.raises(
+            cd_mod.CDWorkflowError,
+            match=r"Ruff lint and Pytest \(worker\) \(failure\)",
+        ):
+            cd_mod.verify_ci_checks_passed(
+                "etalab-ia/document-ia", TEST_SHA, "ghs_secret_token"
+            )
+
+    assert mock_urlopen.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_verify_ci_checks_passed_deduplicates_rerun_by_highest_id(
+    cd_mod: Any,
+) -> None:
+    runs = _make_required_check_runs(cd_mod, start_id=200)
+    # Add an older failed run (lower id) for one of the required checks
+    runs.append(
+        {
+            "id": 50,
+            "name": "Ruff lint and Pytest (infra)",
+            "status": "completed",
+            "conclusion": "failure",
+        }
+    )
+    payload = {"total_count": len(runs), "check_runs": runs}
+    with (
+        patch(
+            "urllib.request.urlopen", return_value=_FakeHTTPResponse(payload)
+        ) as mock_urlopen,
+        patch("time.sleep") as mock_sleep,
+    ):
+        cd_mod.verify_ci_checks_passed(
+            "etalab-ia/document-ia", TEST_SHA, "ghs_secret_token"
+        )
+
+    assert mock_urlopen.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+def test_verify_ci_checks_passed_polls_until_in_progress_checks_succeed(
+    cd_mod: Any,
+) -> None:
+    first_payload = {
+        "total_count": len(cd_mod.REQUIRED_CI_CHECK_NAMES),
+        "check_runs": _make_required_check_runs(
+            cd_mod,
+            overrides={"Gitleaks (historique complet)": ("in_progress", None)},
+        ),
+    }
+    second_payload = {
+        "total_count": len(cd_mod.REQUIRED_CI_CHECK_NAMES),
+        "check_runs": _make_required_check_runs(cd_mod),
+    }
+    with (
+        patch(
+            "urllib.request.urlopen",
+            side_effect=[
+                _FakeHTTPResponse(first_payload),
+                _FakeHTTPResponse(second_payload),
+            ],
+        ) as mock_urlopen,
+        patch("time.monotonic", side_effect=[0.0, 1.0, 16.0]),
+        patch("time.sleep") as mock_sleep,
+    ):
+        cd_mod.verify_ci_checks_passed(
+            "etalab-ia/document-ia",
+            TEST_SHA,
+            "ghs_secret_token",
+            poll_interval_seconds=15.0,
+            max_wait_seconds=60.0,
+        )
+
+    assert mock_urlopen.call_count == 2
+    mock_sleep.assert_called_once_with(15.0)
+
+
+def test_verify_ci_checks_passed_timeout_and_never_leaks_token(cd_mod: Any) -> None:
+    secret_token = "ghs_super_secret_check_runs_token_999"
+    # Missing Gitleaks and in_progress api check
+    runs = [
+        run
+        for run in _make_required_check_runs(
+            cd_mod,
+            overrides={"Ruff lint and Pytest (api)": ("in_progress", None)},
+        )
+        if run["name"] != "Gitleaks (historique complet)"
+    ]
+    payload = {"total_count": len(runs), "check_runs": runs}
+
+    with (
+        patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(payload)),
+        patch("time.monotonic", side_effect=[0.0, 5.0, 31.0]),
+        patch("time.sleep") as mock_sleep,
+    ):
+        with pytest.raises(cd_mod.CDWorkflowError) as exc_info:
+            cd_mod.verify_ci_checks_passed(
+                "etalab-ia/document-ia",
+                TEST_SHA,
+                secret_token,
+                poll_interval_seconds=15.0,
+                max_wait_seconds=30.0,
+            )
+
+    err_msg = str(exc_info.value)
+    assert "Timed out waiting for required CI checks" in err_msg
+    assert "Gitleaks (historique complet)" in err_msg
+    assert "Ruff lint and Pytest (api) (in_progress)" in err_msg
+    assert secret_token not in err_msg
+    mock_sleep.assert_called_once_with(15.0)
+
+    # HTTP error must also fail closed without leaking gh_token
+    http_err = urllib.error.HTTPError(
+        url="https://api.github.com/repos/etalab-ia/document-ia/commits/x/check-runs",
+        code=403,
+        msg=f"Forbidden ({secret_token})",
+        hdrs=Message(),
+        fp=io.BytesIO(b'{"message": "forbidden"}'),
+    )
+    with patch("urllib.request.urlopen", side_effect=http_err):
+        with pytest.raises(cd_mod.CDWorkflowError) as http_exc_info:
+            cd_mod.verify_ci_checks_passed(
+                "etalab-ia/document-ia", TEST_SHA, secret_token
+            )
+    assert "HTTP 403" in str(http_exc_info.value)
+    assert secret_token not in str(http_exc_info.value)

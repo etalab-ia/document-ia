@@ -6,13 +6,12 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
-  workflow_call:
 
 # Aucun droit par défaut : chaque job déclare ce dont il a besoin.
 permissions: {}
 
 concurrency:
-  group: document-ia-ci-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

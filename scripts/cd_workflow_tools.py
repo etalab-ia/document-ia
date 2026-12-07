@@ -30,6 +30,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any, cast
 import urllib.error
 import urllib.parse
@@ -49,6 +50,18 @@ PROTECTED_BRANCHES: frozenset[str] = frozenset({"main", "develop", "sandbox"})
 PREVIEW_LABEL_NAME: str = "build-preview"
 GITHUB_API_HOST: str = "https://api.github.com"
 GITHUB_API_TIMEOUT_SECONDS: int = 15
+CHECK_RUNS_PER_PAGE: int = 100
+CHECK_RUNS_MAX_PAGES: int = 20
+REQUIRED_CI_CHECK_NAMES: tuple[str, ...] = (
+    "Ruff lint and Pytest (api)",
+    "Ruff lint and Pytest (infra)",
+    "Ruff lint and Pytest (worker)",
+    "Ruff lint and Pytest (schemas)",
+    "Ruff lint and Pytest (evals)",
+    "Ruff lint and Pytest (auto-scaler)",
+    "Gitleaks (historique complet)",
+    "uv (verrou de workspace)",
+)
 _GITHUB_API_NETWORK_ERRORS: tuple[type[Exception], ...] = (
     urllib.error.URLError,
     TimeoutError,
@@ -280,6 +293,182 @@ def detect_open_pr_number(
     )
 
 
+def _fetch_commit_check_runs(
+    owner: str,
+    repo: str,
+    commit_sha: str,
+    gh_token: str,
+) -> list[dict[str, Any]]:
+    """Fetch all GitHub Check Runs for `owner/repo@commit_sha` with pagination.
+
+    Never logs or leaks `gh_token` in error messages.
+    """
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "document-ia-cd-planner/1.0",
+    }
+    cleaned_token = gh_token.strip()
+    if cleaned_token:
+        headers["Authorization"] = f"Bearer {cleaned_token}"
+
+    quoted_owner = urllib.parse.quote(owner, safe="")
+    quoted_repo = urllib.parse.quote(repo, safe="")
+    all_runs: list[dict[str, Any]] = []
+
+    for page in range(1, CHECK_RUNS_MAX_PAGES + 1):
+        url = (
+            f"{GITHUB_API_HOST}/repos/{quoted_owner}/{quoted_repo}/commits/"
+            f"{commit_sha}/check-runs?per_page={CHECK_RUNS_PER_PAGE}&page={page}"
+        )
+        request = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(
+                request, timeout=GITHUB_API_TIMEOUT_SECONDS
+            ) as response:
+                raw_payload: object = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise CDWorkflowError(
+                f"Failed to query GitHub check runs for {owner}/{repo}@{commit_sha[:7]}: "
+                f"HTTP {exc.code}."
+            ) from None
+        except _GITHUB_API_NETWORK_ERRORS:
+            raise CDWorkflowError(
+                f"Failed to query GitHub check runs for {owner}/{repo}@{commit_sha[:7]}: "
+                "network or JSON decoding error."
+            ) from None
+
+        if not isinstance(raw_payload, dict):
+            raise CDWorkflowError(
+                f"Unexpected GitHub check runs payload for {owner}/{repo}@{commit_sha[:7]}: "
+                "expected JSON object."
+            )
+
+        payload = cast(dict[str, Any], raw_payload)
+        raw_runs: object = payload.get("check_runs")
+        if not isinstance(raw_runs, list):
+            raise CDWorkflowError(
+                f"Unexpected GitHub check runs payload for {owner}/{repo}@{commit_sha[:7]}: "
+                "missing 'check_runs' list."
+            )
+
+        page_runs = cast(list[object], raw_runs)
+        for entry in page_runs:
+            if isinstance(entry, dict):
+                all_runs.append(cast(dict[str, Any], entry))
+
+        raw_total: object = payload.get("total_count")
+        total_count = (
+            raw_total
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+            else None
+        )
+
+        if not page_runs:
+            break
+        if total_count is not None:
+            if len(all_runs) >= total_count:
+                break
+        elif len(page_runs) < CHECK_RUNS_PER_PAGE:
+            break
+
+    return all_runs
+
+
+def verify_ci_checks_passed(
+    repository: str,
+    commit_sha: str,
+    gh_token: str,
+    *,
+    poll_interval_seconds: float = 15.0,
+    max_wait_seconds: float = 900.0,
+) -> None:
+    """Verify all required CI Check Runs succeeded for `commit_sha`.
+
+    - Deduplicates check runs by `name`, keeping the highest `id` (latest re-run).
+    - Fails fast immediately (0s wait) if any required check completed without
+      `conclusion == "success"`.
+    - Succeeds immediately (0s wait) if all required checks completed with
+      `conclusion == "success"`.
+    - Polls with a bounded timeout (`max_wait_seconds`) when required checks are
+      missing (CI starting) or still `queued`/`in_progress`.
+    """
+    repo_cleaned = _validate_github_repo(repository, env_var="GITHUB_REPOSITORY")
+    sha_cleaned = commit_sha.strip()
+    if not GIT_SHA_RE.match(sha_cleaned):
+        raise CDWorkflowError(
+            f"Invalid or missing commit SHA '{sha_cleaned}': "
+            "expected 40-char hex commit SHA."
+        )
+
+    owner, repo = repo_cleaned.split("/", 1)
+    deadline = time.monotonic() + max(0.0, max_wait_seconds)
+
+    while True:
+        check_runs = _fetch_commit_check_runs(owner, repo, sha_cleaned, gh_token)
+
+        latest_by_name: dict[str, dict[str, Any]] = {}
+        latest_id_by_name: dict[str, int] = {}
+        for run in check_runs:
+            name: object = run.get("name")
+            run_id: object = run.get("id")
+            if not isinstance(name, str) or not name:
+                continue
+            normalized_id = (
+                run_id
+                if isinstance(run_id, int) and not isinstance(run_id, bool)
+                else -1
+            )
+            if (
+                name not in latest_id_by_name
+                or normalized_id >= latest_id_by_name[name]
+            ):
+                latest_id_by_name[name] = normalized_id
+                latest_by_name[name] = run
+
+        failed: list[str] = []
+        pending: list[str] = []
+        missing: list[str] = []
+
+        for check_name in REQUIRED_CI_CHECK_NAMES:
+            run = latest_by_name.get(check_name)
+            if run is None:
+                missing.append(check_name)
+                continue
+            status = str(run.get("status") or "").strip().lower()
+            conclusion = str(run.get("conclusion") or "").strip().lower()
+            if status == "completed":
+                if conclusion != "success":
+                    failed.append(f"{check_name} ({conclusion or 'unknown'})")
+            else:
+                pending.append(f"{check_name} ({status or 'unknown'})")
+
+        if failed:
+            raise CDWorkflowError(
+                f"Refusing CD build for {sha_cleaned[:7]}: required CI check(s) failed: "
+                f"{', '.join(failed)}."
+            )
+
+        if not missing and not pending:
+            return
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            details: list[str] = []
+            if missing:
+                details.append(f"missing: {', '.join(missing)}")
+            if pending:
+                details.append(f"in progress: {', '.join(pending)}")
+            raise CDWorkflowError(
+                f"Timed out waiting for required CI checks on {sha_cleaned[:7]} "
+                f"({'; '.join(details)})."
+            )
+
+        sleep_seconds = min(max(0.0, poll_interval_seconds), remaining)
+        if sleep_seconds > 0:
+            time.sleep(sleep_seconds)
+
+
 def compute_plan(env: Mapping[str, str]) -> PlanResult:
     """Compute the dynamic CD matrix and enforce all fail-closed guardrails."""
     event_name = env.get("GITHUB_EVENT_NAME", "").strip()
@@ -310,6 +499,7 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
     scw_tag_suffixes: list[str] = []
     release_tag = ""
     environment = ""
+    ci_check_commit_sha: str | None = None
 
     if event_name == "release":
         release_tag = env.get("RELEASE_TAG_NAME", "").strip() or ref_name
@@ -338,6 +528,7 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
         scw_push_enabled = True
         scw_tag_suffixes = [f"staging-{short_sha}"]
         environment = "staging"
+        ci_check_commit_sha = git_sha
 
     elif event_name == "pull_request":
         pr_label_name = env.get("PR_LABEL_NAME", "").strip()
@@ -377,6 +568,7 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
         scw_push_enabled = True
         scw_tag_suffixes = [f"pr-{raw_pr_number}-{tag_short_sha}"]
         environment = f"pr-{raw_pr_number}"
+        ci_check_commit_sha = pr_head_sha or git_sha
 
     elif event_name == "workflow_dispatch":
         push_to_scaleway = (
@@ -444,6 +636,13 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
             raise CDWorkflowError(
                 "SCW_REGISTRY_SECRET_KEY secret is not configured (fail-closed)."
             )
+
+    if ci_check_commit_sha is not None:
+        verify_ci_checks_passed(
+            repository=repository,
+            commit_sha=ci_check_commit_sha,
+            gh_token=env.get("GH_TOKEN", ""),
+        )
 
     matrix_items: list[dict[str, str]] = []
     for spec in selected_specs:
@@ -721,16 +920,16 @@ def render_pr_preview_comment(
     return "\n".join(lines)
 
 
-def _validate_github_repo(repo: str) -> str:
+def _validate_github_repo(repo: str, *, env_var: str = "GH_REPO") -> str:
     cleaned = repo.strip()
     if not GITHUB_REPO_RE.match(cleaned):
         raise CDWorkflowError(
-            f"Invalid or missing GH_REPO '{cleaned}': expected '<owner>/<repo>'."
+            f"Invalid or missing {env_var} '{cleaned}': expected '<owner>/<repo>'."
         )
     owner, name = cleaned.split("/", 1)
     if owner in {".", ".."} or name in {".", ".."}:
         raise CDWorkflowError(
-            f"Invalid GH_REPO '{cleaned}': '.' and '..' path segments are forbidden."
+            f"Invalid {env_var} '{cleaned}': '.' and '..' path segments are forbidden."
         )
     return cleaned
 
