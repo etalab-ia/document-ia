@@ -330,6 +330,46 @@ def _write_all_6_inventories(
         )
 
 
+def _write_core_4_inventories(
+    inventory_dir: Path,
+    cd_mod: Any,
+    *,
+    pr_number: str = "307",
+    head_short_sha: str = "abcdef0",
+    git_sha: str = TEST_SHA,
+    inject_dirty_chars: bool = False,
+    omit_digest_for_role: str | None = None,
+) -> None:
+    inventory_dir.mkdir(parents=True, exist_ok=True)
+    for spec in cd_mod.COMPONENT_CATALOG:
+        if not spec.is_core:
+            continue
+        scw_tag = f"{TEST_SCW_ENDPOINT}/{spec.artifact}:pr-{pr_number}-{head_short_sha}"
+        scw_digest: str | None = f"{TEST_SCW_ENDPOINT}/{spec.artifact}@sha256:deadbeef"
+        if inject_dirty_chars and spec.role == "api":
+            scw_tag = f"{scw_tag}`pipe|new\nline"
+            scw_digest = f"{scw_digest}`bad|ch\r\nar"
+        if omit_digest_for_role == spec.role:
+            scw_digest = None
+        payload = {
+            "artifact": spec.artifact,
+            "role": spec.role,
+            "environment": f"pr-{pr_number}",
+            "git_sha": git_sha,
+            "image_id": "sha256:123456",
+            "published_tags": [],
+            "repo_digest": None,
+            "scw_published_tags": [scw_tag],
+            "scw_repo_digest": scw_digest,
+            "flake_lock_sha256": "f" * 64,
+            "uv_lock_sha256": "u" * 64,
+            "nix_runtime_store_path": "/nix/store/abc-env",
+        }
+        (inventory_dir / f"{spec.artifact}-inventory.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+
+
 def test_update_release_notes_null_body_idempotent_merge_and_sanitization(
     cd_mod: Any, tmp_path: Path
 ) -> None:
@@ -745,8 +785,273 @@ def test_plan_pull_request_rejects_wrong_label_fork_invalid_pr_and_invalid_sha(
             cd_mod.compute_plan(env)
 
 
+def test_comment_pr_preview_creates_new_comment_with_4_core_images_and_sanitization(
+    cd_mod: Any, tmp_path: Path
+) -> None:
+    head_sha = "abcdef0123456789abcdef0123456789abcdef01"
+    inv_dir = tmp_path / "inventory"
+    comment_path = tmp_path / "pr-preview-comment.md"
+    _write_core_4_inventories(
+        inv_dir,
+        cd_mod,
+        pr_number="307",
+        head_short_sha=head_sha[:7],
+        inject_dirty_chars=True,
+        omit_digest_for_role="worker",
+    )
+
+    calls: list[list[str]] = []
+
+    def fake_gh(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[:3] == ["gh", "api", "--paginate"]:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout=json.dumps([{"id": 101, "body": "Regular review comment"}]),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    env = {
+        "GH_REPO": "etalab-ia/document-ia",
+        "PR_NUMBER": "307",
+        "PR_HEAD_SHA": head_sha,
+        "GITHUB_SHA": TEST_SHA,
+        "RUN_URL": "https://github.com/etalab-ia/document-ia/actions/runs/987654321",
+    }
+    with patch("subprocess.run", side_effect=fake_gh):
+        body = cd_mod.comment_pr_preview(
+            env, inventory_dir=inv_dir, comment_path=comment_path
+        )
+
+    assert comment_path.is_file()
+    assert comment_path.read_text(encoding="utf-8").strip() == body.strip()
+    assert body.startswith(cd_mod.PREVIEW_COMMENT_MARKER)
+    assert "## 🚀 Scaleway Preview Images (`pr-307` — `abcdef0`)" in body
+    assert "| Component | Role | Scaleway Tag | Scaleway Digest |" in body
+
+    # All 4 core components present with full Scaleway tags & digests; non-core excluded
+    for artifact in cd_mod.EXPECTED_CORE_COMPONENTS:
+        assert f"`{artifact}`" in body
+        assert f"{TEST_SCW_ENDPOINT}/{artifact}:pr-307-abcdef0" in body
+    assert "document-ia-evals" not in body
+    assert "document-ia-auto-scaler" not in body
+
+    # Sanitization of backticks, pipes, and newlines + Unavailable fallback
+    expected_api_tag = (
+        f"{TEST_SCW_ENDPOINT}/document-ia-api:pr-307-{head_sha[:7]}'pipe\\|new line"
+    )
+    assert f"`{expected_api_tag}`" in body
+    assert f"`{TEST_SCW_ENDPOINT}/document-ia-api@sha256:deadbeef'bad\\|ch  ar`" in body
+    assert "*Unavailable*" in body
+    assert "https://github.com/etalab-ia/document-ia/actions/runs/987654321" in body
+    assert "7 days" in body
+
+    # Non-HTTPS run URL must be ignored
+    unsafe_rendered = cd_mod.render_pr_preview_comment(
+        "307",
+        head_sha,
+        cd_mod.load_component_inventories(
+            inv_dir, TEST_SHA, expected_components=cd_mod.EXPECTED_CORE_COMPONENTS
+        ),
+        run_url="javascript:alert(1)",
+    )
+    assert "javascript:" not in unsafe_rendered
+
+    # Verified gh commands: list comments + gh pr comment create
+    assert calls == [
+        [
+            "gh",
+            "api",
+            "--paginate",
+            "repos/etalab-ia/document-ia/issues/307/comments",
+        ],
+        [
+            "gh",
+            "pr",
+            "comment",
+            "307",
+            "--body-file",
+            str(comment_path),
+        ],
+    ]
+
+
+def test_comment_pr_preview_updates_existing_marked_comment_idempotently(
+    cd_mod: Any, tmp_path: Path
+) -> None:
+    inv_dir = tmp_path / "inventory"
+    comment_path = tmp_path / "pr-preview-comment.md"
+    _write_core_4_inventories(
+        inv_dir,
+        cd_mod,
+        pr_number="307",
+        head_short_sha=TEST_SHA[:7],
+    )
+
+    calls: list[list[str]] = []
+    # Simulate multi-page concatenated JSON arrays emitted by `gh api --paginate`
+    paginated_stdout = json.dumps(
+        [
+            {"id": 100, "body": "Unrelated comment"},
+            {"id": 200, "body": f"{cd_mod.PREVIEW_COMMENT_MARKER}\nOld preview #1"},
+            {"id": True, "body": f"{cd_mod.PREVIEW_COMMENT_MARKER}\nBool id ignored"},
+            {"id": 0, "body": f"{cd_mod.PREVIEW_COMMENT_MARKER}\nZero id ignored"},
+        ]
+    ) + json.dumps(
+        [
+            {"id": 350, "body": f"{cd_mod.PREVIEW_COMMENT_MARKER}\nOld preview #2"},
+            {"id": 400, "body": "Another human review comment"},
+        ]
+    )
+
+    def fake_gh(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[:3] == ["gh", "api", "--paginate"]:
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout=paginated_stdout, stderr=""
+            )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    # Omit PR_HEAD_SHA to verify fallback to GITHUB_SHA
+    env = {
+        "GH_REPO": "etalab-ia/document-ia",
+        "PR_NUMBER": "307",
+        "GITHUB_SHA": TEST_SHA,
+    }
+    with patch("subprocess.run", side_effect=fake_gh):
+        body = cd_mod.comment_pr_preview(
+            env, inventory_dir=inv_dir, comment_path=comment_path
+        )
+
+    assert f"## 🚀 Scaleway Preview Images (`pr-307` — `{TEST_SHA[:7]}`)" in body
+    assert calls == [
+        [
+            "gh",
+            "api",
+            "--paginate",
+            "repos/etalab-ia/document-ia/issues/307/comments",
+        ],
+        [
+            "gh",
+            "api",
+            "-X",
+            "PATCH",
+            "repos/etalab-ia/document-ia/issues/comments/350",
+            "-F",
+            f"body=@{comment_path}",
+        ],
+    ]
+
+
+def test_comment_pr_preview_fails_closed_on_missing_inventory_and_invalid_inputs(
+    cd_mod: Any, tmp_path: Path
+) -> None:
+    inv_dir = tmp_path / "inventory"
+    comment_path = tmp_path / "pr-preview-comment.md"
+    _write_core_4_inventories(inv_dir, cd_mod)
+
+    # Missing core component inventory
+    (inv_dir / "document-ia-worker-inventory.json").unlink()
+    with pytest.raises(cd_mod.CDWorkflowError, match="Missing required component"):
+        cd_mod.comment_pr_preview(
+            {
+                "GH_REPO": "etalab-ia/document-ia",
+                "PR_NUMBER": "307",
+                "GITHUB_SHA": TEST_SHA,
+            },
+            inventory_dir=inv_dir,
+            comment_path=comment_path,
+        )
+
+    _write_core_4_inventories(inv_dir, cd_mod)
+
+    # Invalid PR_NUMBER
+    for bad_pr in ("", "0", "-5", "abc", "042"):
+        with pytest.raises(
+            cd_mod.CDWorkflowError, match="Invalid or missing PR_NUMBER"
+        ):
+            cd_mod.comment_pr_preview(
+                {
+                    "GH_REPO": "etalab-ia/document-ia",
+                    "PR_NUMBER": bad_pr,
+                    "GITHUB_SHA": TEST_SHA,
+                },
+                inventory_dir=inv_dir,
+                comment_path=comment_path,
+            )
+
+    # Invalid GITHUB_SHA
+    for bad_sha in ("", "not-a-sha", "0123456"):
+        with pytest.raises(
+            cd_mod.CDWorkflowError, match="Invalid or missing GITHUB_SHA"
+        ):
+            cd_mod.comment_pr_preview(
+                {
+                    "GH_REPO": "etalab-ia/document-ia",
+                    "PR_NUMBER": "307",
+                    "GITHUB_SHA": bad_sha,
+                },
+                inventory_dir=inv_dir,
+                comment_path=comment_path,
+            )
+
+    # Invalid PR_HEAD_SHA
+    with pytest.raises(cd_mod.CDWorkflowError, match="Invalid PR_HEAD_SHA"):
+        cd_mod.comment_pr_preview(
+            {
+                "GH_REPO": "etalab-ia/document-ia",
+                "PR_NUMBER": "307",
+                "GITHUB_SHA": TEST_SHA,
+                "PR_HEAD_SHA": "short",
+            },
+            inventory_dir=inv_dir,
+            comment_path=comment_path,
+        )
+
+    # Invalid GH_REPO (including '.' and '..')
+    for bad_repo in ("", "no-slash", "./document-ia", "etalab-ia/..", "a/b/c"):
+        with pytest.raises(cd_mod.CDWorkflowError, match="GH_REPO"):
+            cd_mod.comment_pr_preview(
+                {
+                    "GH_REPO": bad_repo,
+                    "PR_NUMBER": "307",
+                    "GITHUB_SHA": TEST_SHA,
+                },
+                inventory_dir=inv_dir,
+                comment_path=comment_path,
+            )
+
+    # Propagates stderr when gh api fails
+    api_err = subprocess.CalledProcessError(
+        returncode=1,
+        cmd=[
+            "gh",
+            "api",
+            "--paginate",
+            "repos/etalab-ia/document-ia/issues/307/comments",
+        ],
+        stderr="HTTP 403: Resource not accessible by integration",
+    )
+    with patch("subprocess.run", side_effect=api_err):
+        with pytest.raises(
+            cd_mod.CDWorkflowError,
+            match="Resource not accessible by integration",
+        ):
+            cd_mod.comment_pr_preview(
+                {
+                    "GH_REPO": "etalab-ia/document-ia",
+                    "PR_NUMBER": "307",
+                    "GITHUB_SHA": TEST_SHA,
+                },
+                inventory_dir=inv_dir,
+                comment_path=comment_path,
+            )
+
+
 def test_cd_workflow_pull_request_preview_label_guardrails() -> None:
-    """Verify document-ia-cd.yml pull_request trigger, plan guardrails, and isolated label removal job."""
+    """Verify document-ia-cd.yml pull_request trigger, plan guardrails, and finalize-pr-preview job."""
     workflow_path = WORKFLOWS_DIR / "document-ia-cd.yml"
     data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
     triggers = data.get("on") if "on" in data else data.get(True)
@@ -763,18 +1068,37 @@ def test_cd_workflow_pull_request_preview_label_guardrails() -> None:
         "github.event.pull_request.head.repo.full_name == github.repository" in plan_if
     )
 
-    remove_job = jobs["remove-preview-label"]
-    assert remove_job.get("permissions") == {"pull-requests": "write"}
-    assert remove_job.get("needs") == ["plan", "build-verify-and-publish"]
-    remove_if = str(remove_job.get("if", ""))
-    assert "always()" in remove_if
-    assert "github.event_name == 'pull_request'" in remove_if
-    assert "needs.plan.result == 'success'" in remove_if
+    assert "remove-preview-label" not in jobs
+    finalize_job = jobs["finalize-pr-preview"]
+    assert finalize_job.get("permissions") == {
+        "contents": "read",
+        "pull-requests": "write",
+    }
+    assert finalize_job.get("needs") == ["plan", "build-verify-and-publish"]
+    finalize_if = str(finalize_job.get("if", ""))
+    assert "always()" in finalize_if
+    assert "github.event_name == 'pull_request'" in finalize_if
+    assert "needs.plan.result == 'success'" in finalize_if
 
-    remove_steps = remove_job.get("steps", [])
-    assert len(remove_steps) == 1
-    assert not any(
-        str(step.get("uses", "")).startswith("actions/checkout@")
-        for step in remove_steps
-        if isinstance(step, dict)
-    )
+    finalize_steps = finalize_job.get("steps", [])
+    assert len(finalize_steps) == 4
+
+    checkout_step, download_step, comment_step, remove_step = finalize_steps
+    for success_step in (checkout_step, download_step, comment_step):
+        assert "needs.build-verify-and-publish.result == 'success'" in str(
+            success_step.get("if", "")
+        )
+
+    assert str(checkout_step.get("uses", "")).startswith("actions/checkout@")
+    assert checkout_step["with"]["sparse-checkout"] == "scripts/cd_workflow_tools.py"
+    assert checkout_step["with"]["sparse-checkout-cone-mode"] is False
+    assert checkout_step["with"]["persist-credentials"] is False
+
+    assert str(download_step.get("uses", "")).startswith("actions/download-artifact@")
+    assert download_step["with"]["pattern"] == "inventory-*"
+    assert download_step["with"]["path"] == "dist/inventory"
+    assert download_step["with"]["merge-multiple"] is True
+
+    assert "comment-pr-preview" in str(comment_step.get("run", ""))
+    assert "always()" in str(remove_step.get("if", ""))
+    assert "--remove-label" in str(remove_step.get("run", ""))

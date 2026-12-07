@@ -517,16 +517,47 @@ jobs:
     secrets:
       SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
 
-  remove-preview-label:
-    name: Remove build-preview label
+  finalize-pr-preview:
+    name: Comment Preview Images & Remove Label
     needs: [plan, build-verify-and-publish]
     if: ${{ always() && github.event_name == 'pull_request' && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: write
     steps:
+      - name: Sparse checkout CD tools script
+        if: ${{ needs.build-verify-and-publish.result == 'success' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/cd_workflow_tools.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download component inventory artifacts
+        if: ${{ needs.build-verify-and-publish.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: inventory-*
+          path: dist/inventory
+          merge-multiple: true
+
+      - name: Post or update Scaleway preview images PR comment
+        if: ${{ needs.build-verify-and-publish.result == 'success' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 scripts/cd_workflow_tools.py comment-pr-preview
+
       - name: Remove build-preview label from PR
+        if: ${{ always() }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}

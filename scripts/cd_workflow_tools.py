@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stdlib-only CD workflow planning and release notes enrichment tool.
+"""Stdlib-only CD workflow planning, PR preview commenting, and release notes tool.
 
 Subcommands:
 - `plan`: Evaluates GitHub Actions event context (`release`, `push` on
@@ -11,6 +11,9 @@ Subcommands:
   `dist/release-images-inventory.json`, renders an idempotent Markdown digest
   table between HTML markers, updates the GitHub Release body, uploads the
   consolidated JSON asset, and appends the summary to `$GITHUB_STEP_SUMMARY`.
+- `comment-pr-preview`: Loads the 4 core component inventories for a
+  `build-preview` pull request build, renders a Markdown table of full Scaleway
+  tags and immutable digests, and idempotently posts or updates a PR comment.
 
 Zero third-party dependencies (Python 3.12+ stdlib only).
 """
@@ -55,6 +58,7 @@ _GITHUB_API_NETWORK_ERRORS: tuple[type[Exception], ...] = (
 
 START_MARKER: str = "<!-- document-ia-cd-images:start -->"
 END_MARKER: str = "<!-- document-ia-cd-images:end -->"
+PREVIEW_COMMENT_MARKER: str = "<!-- document-ia-cd-preview -->"
 
 
 def _sanitize_gha_message(message: str) -> str:
@@ -127,6 +131,9 @@ COMPONENT_CATALOG: tuple[ComponentSpec, ...] = (
 
 EXPECTED_RELEASE_COMPONENTS: tuple[str, ...] = tuple(
     spec.artifact for spec in COMPONENT_CATALOG
+)
+EXPECTED_CORE_COMPONENTS: tuple[str, ...] = tuple(
+    spec.artifact for spec in COMPONENT_CATALOG if spec.is_core
 )
 
 
@@ -523,11 +530,23 @@ def _extract_short_tags(tags: object) -> str:
     return ", ".join(_md_code(t) for t in short)
 
 
+def _extract_full_tags(tags: object) -> str:
+    if not isinstance(tags, list) or not tags:
+        return "*Unavailable*"
+    tag_list = cast(list[object], tags)
+    cleaned = [str(tag).strip() for tag in tag_list if str(tag).strip()]
+    if not cleaned:
+        return "*Unavailable*"
+    return ", ".join(_md_code(t) for t in cleaned)
+
+
 def load_component_inventories(
     inventory_dir: Path,
     git_sha: str,
+    *,
+    expected_components: tuple[str, ...] = EXPECTED_RELEASE_COMPONENTS,
 ) -> list[dict[str, Any]]:
-    """Load and validate all 6 required release component inventories."""
+    """Load and validate all required component inventories."""
     if not GIT_SHA_RE.match(git_sha):
         raise CDWorkflowError(
             f"Invalid or missing GITHUB_SHA '{git_sha}': expected 40-char hex commit SHA."
@@ -558,13 +577,13 @@ def load_component_inventories(
             )
         inventories[artifact] = data
 
-    missing = [name for name in EXPECTED_RELEASE_COMPONENTS if name not in inventories]
+    missing = [name for name in expected_components if name not in inventories]
     if missing:
         raise CDWorkflowError(
             f"Missing required component inventories: {', '.join(missing)}"
         )
 
-    return [inventories[name] for name in EXPECTED_RELEASE_COMPONENTS]
+    return [inventories[name] for name in expected_components]
 
 
 def render_release_section(
@@ -654,6 +673,216 @@ def merge_release_body(current_body: str, section_block: str) -> str:
     return section_block + "\n"
 
 
+def render_pr_preview_comment(
+    pr_number: str,
+    head_sha: str,
+    ordered_components: list[dict[str, Any]],
+    *,
+    run_url: str = "",
+) -> str:
+    """Render an idempotent PR preview comment listing Scaleway tags and digests."""
+    short_sha = head_sha[:7]
+    lines: list[str] = [
+        PREVIEW_COMMENT_MARKER,
+        f"## 🚀 Scaleway Preview Images (`pr-{pr_number}` — `{short_sha}`)",
+        "",
+        "| Component | Role | Scaleway Tag | Scaleway Digest |",
+        "| :--- | :--- | :--- | :--- |",
+    ]
+
+    for item in ordered_components:
+        artifact = str(item["artifact"])
+        role = str(item["role"])
+        scw_tag_cell = _extract_full_tags(item.get("scw_published_tags"))
+
+        scw_digest_raw = item.get("scw_repo_digest")
+        if isinstance(scw_digest_raw, str) and scw_digest_raw.strip():
+            scw_digest_cell = _md_code(scw_digest_raw.strip())
+        else:
+            scw_digest_cell = "*Unavailable*"
+
+        lines.append(
+            f"| {_md_code(artifact)} | {_md_code(role)} | "
+            f"{scw_tag_cell} | {scw_digest_cell} |"
+        )
+
+    lines.append("")
+    cleaned_run_url = run_url.strip()
+    if cleaned_run_url.startswith("https://") and not any(
+        ch in cleaned_run_url for ch in ("\r", "\n", " ", "\t", ")")
+    ):
+        lines.append(f"Workflow run: [View logs & artifacts]({cleaned_run_url})")
+        lines.append("")
+
+    lines.append(
+        f"> **Retention**: Preview images for `pr-{pr_number}` are automatically "
+        "deleted when this pull request is closed or after 7 days."
+    )
+    return "\n".join(lines)
+
+
+def _validate_github_repo(repo: str) -> str:
+    cleaned = repo.strip()
+    if not GITHUB_REPO_RE.match(cleaned):
+        raise CDWorkflowError(
+            f"Invalid or missing GH_REPO '{cleaned}': expected '<owner>/<repo>'."
+        )
+    owner, name = cleaned.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise CDWorkflowError(
+            f"Invalid GH_REPO '{cleaned}': '.' and '..' path segments are forbidden."
+        )
+    return cleaned
+
+
+def _parse_paginated_json_arrays(raw_stdout: str) -> list[dict[str, Any]]:
+    """Parse one or more concatenated JSON arrays emitted by `gh api --paginate`."""
+    decoder = json.JSONDecoder()
+    text = raw_stdout.strip()
+    if not text:
+        return []
+    pos = 0
+    items: list[dict[str, Any]] = []
+    while pos < len(text):
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            break
+        chunk, next_pos = decoder.raw_decode(text, pos)
+        pos = next_pos
+        if not isinstance(chunk, list):
+            raise CDWorkflowError(
+                "Unexpected response from GitHub comments API: expected JSON array."
+            )
+        for entry in cast(list[object], chunk):
+            if isinstance(entry, dict):
+                items.append(cast(dict[str, Any], entry))
+    return items
+
+
+def comment_pr_preview(
+    env: Mapping[str, str],
+    *,
+    inventory_dir: Path = Path("dist/inventory"),
+    comment_path: Path = Path("dist/pr-preview-comment.md"),
+) -> str:
+    """Post or idempotently update a PR comment with Scaleway preview images."""
+    pr_number = env.get("PR_NUMBER", "").strip()
+    if not PR_NUMBER_RE.match(pr_number):
+        raise CDWorkflowError(
+            f"Invalid or missing PR_NUMBER '{pr_number}': must match ^[1-9][0-9]*$."
+        )
+
+    git_sha = env.get("GITHUB_SHA", "").strip()
+    if not GIT_SHA_RE.match(git_sha):
+        raise CDWorkflowError(
+            f"Invalid or missing GITHUB_SHA '{git_sha}': expected 40-char hex commit SHA."
+        )
+
+    pr_head_sha = env.get("PR_HEAD_SHA", "").strip()
+    if pr_head_sha:
+        if not GIT_SHA_RE.match(pr_head_sha):
+            raise CDWorkflowError(
+                f"Invalid PR_HEAD_SHA '{pr_head_sha}': expected 40-char hex commit SHA."
+            )
+        head_sha = pr_head_sha
+    else:
+        head_sha = git_sha
+
+    repo = _validate_github_repo(env.get("GH_REPO", ""))
+
+    ordered_components = load_component_inventories(
+        inventory_dir,
+        git_sha,
+        expected_components=EXPECTED_CORE_COMPONENTS,
+    )
+
+    comment_body = render_pr_preview_comment(
+        pr_number,
+        head_sha,
+        ordered_components,
+        run_url=env.get("RUN_URL", ""),
+    )
+    comment_path.parent.mkdir(parents=True, exist_ok=True)
+    comment_path.write_text(comment_body + "\n", encoding="utf-8")
+
+    try:
+        list_proc = subprocess.run(
+            [
+                "gh",
+                "api",
+                "--paginate",
+                f"repos/{repo}/issues/{pr_number}/comments",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise CDWorkflowError(
+            f"Failed to list comments on PR #{pr_number}: "
+            f"{exc.stderr.strip() or exc.returncode}"
+        ) from None
+
+    comments = _parse_paginated_json_arrays(list_proc.stdout or "")
+    existing_comment_id: int | None = None
+    for comment in comments:
+        body: object = comment.get("body")
+        cid: object = comment.get("id")
+        if (
+            isinstance(body, str)
+            and PREVIEW_COMMENT_MARKER in body
+            and isinstance(cid, int)
+            and not isinstance(cid, bool)
+            and cid > 0
+        ):
+            existing_comment_id = cid
+
+    if existing_comment_id is not None:
+        try:
+            subprocess.run(
+                [
+                    "gh",
+                    "api",
+                    "-X",
+                    "PATCH",
+                    f"repos/{repo}/issues/comments/{existing_comment_id}",
+                    "-F",
+                    f"body=@{comment_path}",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise CDWorkflowError(
+                f"Failed to update preview comment {existing_comment_id} on PR #{pr_number}: "
+                f"{exc.stderr.strip() or exc.returncode}"
+            ) from None
+    else:
+        try:
+            subprocess.run(
+                [
+                    "gh",
+                    "pr",
+                    "comment",
+                    pr_number,
+                    "--body-file",
+                    str(comment_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise CDWorkflowError(
+                f"Failed to create preview comment on PR #{pr_number}: "
+                f"{exc.stderr.strip() or exc.returncode}"
+            ) from None
+
+    return comment_body
+
+
 def update_release_notes(
     env: Mapping[str, str],
     *,
@@ -738,7 +967,7 @@ def update_release_notes(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="CD workflow planner and release notes updater."
+        description="CD workflow planner, PR preview commenter, and release notes updater."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser(
@@ -762,6 +991,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-body",
         default="dist/release-body.md",
         help="Output path for updated release body Markdown.",
+    )
+    comment_parser = subparsers.add_parser(
+        "comment-pr-preview",
+        help="Post or update an idempotent PR comment with Scaleway preview image tags and digests.",
+    )
+    comment_parser.add_argument(
+        "--inventory-dir",
+        default="dist/inventory",
+        help="Directory containing per-component *-inventory.json files.",
+    )
+    comment_parser.add_argument(
+        "--output-comment",
+        default="dist/pr-preview-comment.md",
+        help="Output path for rendered PR preview comment Markdown.",
     )
     return parser
 
@@ -797,6 +1040,14 @@ def main(argv: list[str] | None = None) -> int:
                 inventory_dir=Path(args.inventory_dir),
                 consolidated_path=Path(args.output_inventory),
                 body_path=Path(args.output_body),
+            )
+            return 0
+
+        if args.command == "comment-pr-preview":
+            comment_pr_preview(
+                os.environ,
+                inventory_dir=Path(args.inventory_dir),
+                comment_path=Path(args.output_comment),
             )
             return 0
     except (
