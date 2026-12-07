@@ -642,3 +642,139 @@ def test_scw_registry_prune_checks_out_trusted_default_branch() -> None:
         == "${{ inputs.script_ref || github.event.repository.default_branch }}"
     )
     assert with_block.get("persist-credentials") is False
+
+
+def test_plan_pull_request_build_preview_internal_repo(cd_mod: Any) -> None:
+    head_sha = "abcdef0123456789abcdef0123456789abcdef01"
+    env = _base_env(
+        GITHUB_EVENT_NAME="pull_request",
+        GITHUB_REF="refs/pull/307/merge",
+        PR_LABEL_NAME="build-preview",
+        PR_NUMBER="307",
+        PR_HEAD_REPO="etalab-ia/document-ia",
+        PR_HEAD_SHA=head_sha,
+    )
+    plan = cd_mod.compute_plan(env)
+    items = plan.matrix["include"]
+    assert len(items) == 4
+    assert plan.environment == "pr-307"
+    assert plan.scw_registry_host == "rg.fr-par.scw.cloud"
+    assert [item["artifact"] for item in items] == [
+        "document-ia-api",
+        "document-ia-worker",
+        "document-ia-remove-ppi",
+        "document-ia-replicate-analytics",
+    ]
+    for item in items:
+        assert item["ghcr_should_push"] == "false"
+        assert item["ghcr_tags"] == ""
+        assert item["scw_should_push"] == "true"
+        assert item["scw_tags"] == (
+            f"{TEST_SCW_ENDPOINT}/{item['artifact']}:pr-307-{head_sha[:7]}"
+        )
+
+    # When PR_HEAD_SHA is omitted, falls back to GITHUB_SHA[:7]
+    env_no_head_sha = _base_env(
+        GITHUB_EVENT_NAME="pull_request",
+        GITHUB_REF="refs/pull/307/merge",
+        PR_LABEL_NAME="build-preview",
+        PR_NUMBER="307",
+        PR_HEAD_REPO="etalab-ia/document-ia",
+        PR_HEAD_SHA="",
+    )
+    fallback_plan = cd_mod.compute_plan(env_no_head_sha)
+    assert all(
+        item["scw_tags"].endswith(f":pr-307-{TEST_SHA[:7]}")
+        for item in fallback_plan.matrix["include"]
+    )
+
+
+def test_plan_pull_request_rejects_wrong_label_fork_invalid_pr_and_invalid_sha(
+    cd_mod: Any,
+) -> None:
+    # Wrong or missing label
+    for bad_label in ("", "enhancement", "build-preview-2"):
+        env = _base_env(
+            GITHUB_EVENT_NAME="pull_request",
+            PR_LABEL_NAME=bad_label,
+            PR_NUMBER="307",
+            PR_HEAD_REPO="etalab-ia/document-ia",
+            PR_HEAD_SHA=TEST_SHA,
+        )
+        with pytest.raises(cd_mod.CDWorkflowError, match="build-preview"):
+            cd_mod.compute_plan(env)
+
+    # Fork or missing head repo (defense in depth)
+    for bad_repo in ("", "attacker/document-ia", "etalab-ia/other-repo"):
+        env = _base_env(
+            GITHUB_EVENT_NAME="pull_request",
+            PR_LABEL_NAME="build-preview",
+            PR_NUMBER="307",
+            PR_HEAD_REPO=bad_repo,
+            PR_HEAD_SHA=TEST_SHA,
+        )
+        with pytest.raises(
+            cd_mod.CDWorkflowError, match="external or unknown repository"
+        ):
+            cd_mod.compute_plan(env)
+
+    # Invalid or missing PR_NUMBER
+    for bad_pr in ("", "0", "-1", "abc", "042", "307;rm -rf /"):
+        env = _base_env(
+            GITHUB_EVENT_NAME="pull_request",
+            PR_LABEL_NAME="build-preview",
+            PR_NUMBER=bad_pr,
+            PR_HEAD_REPO="etalab-ia/document-ia",
+            PR_HEAD_SHA=TEST_SHA,
+        )
+        with pytest.raises(
+            cd_mod.CDWorkflowError, match="Invalid or missing PR_NUMBER"
+        ):
+            cd_mod.compute_plan(env)
+
+    # Invalid PR_HEAD_SHA
+    for bad_sha in ("not-a-sha", "0123456", "g" * 40):
+        env = _base_env(
+            GITHUB_EVENT_NAME="pull_request",
+            PR_LABEL_NAME="build-preview",
+            PR_NUMBER="307",
+            PR_HEAD_REPO="etalab-ia/document-ia",
+            PR_HEAD_SHA=bad_sha,
+        )
+        with pytest.raises(cd_mod.CDWorkflowError, match="Invalid PR_HEAD_SHA"):
+            cd_mod.compute_plan(env)
+
+
+def test_cd_workflow_pull_request_preview_label_guardrails() -> None:
+    """Verify document-ia-cd.yml pull_request trigger, plan guardrails, and isolated label removal job."""
+    workflow_path = WORKFLOWS_DIR / "document-ia-cd.yml"
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    triggers = data.get("on") if "on" in data else data.get(True)
+    assert isinstance(triggers, dict)
+
+    assert "pull_request_target" not in triggers
+    assert triggers.get("pull_request") == {"types": ["labeled"]}
+
+    jobs = data["jobs"]
+    plan_if = str(jobs["plan"].get("if", ""))
+    assert "github.event_name != 'pull_request'" in plan_if
+    assert "github.event.label.name == 'build-preview'" in plan_if
+    assert (
+        "github.event.pull_request.head.repo.full_name == github.repository" in plan_if
+    )
+
+    remove_job = jobs["remove-preview-label"]
+    assert remove_job.get("permissions") == {"pull-requests": "write"}
+    assert remove_job.get("needs") == ["plan", "build-verify-and-publish"]
+    remove_if = str(remove_job.get("if", ""))
+    assert "always()" in remove_if
+    assert "github.event_name == 'pull_request'" in remove_if
+    assert "needs.plan.result == 'success'" in remove_if
+
+    remove_steps = remove_job.get("steps", [])
+    assert len(remove_steps) == 1
+    assert not any(
+        str(step.get("uses", "")).startswith("actions/checkout@")
+        for step in remove_steps
+        if isinstance(step, dict)
+    )

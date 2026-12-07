@@ -3,7 +3,8 @@
 
 Subcommands:
 - `plan`: Evaluates GitHub Actions event context (`release`, `push` on
-  `sandbox`/`develop`, `workflow_dispatch`), enforces fail-closed security
+  `sandbox`/`develop`, `pull_request` labeled `build-preview`,
+  `workflow_dispatch`), enforces fail-closed security
   guardrails, auto-detects open PR numbers when needed, and emits the dynamic
   build matrix to `$GITHUB_OUTPUT`.
 - `update-release-notes`: Consolidates the 6 component inventories into
@@ -42,6 +43,7 @@ GIT_SHA_RE: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{40}$")
 GITHUB_REPO_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 PROTECTED_BRANCHES: frozenset[str] = frozenset({"main", "develop", "sandbox"})
+PREVIEW_LABEL_NAME: str = "build-preview"
 GITHUB_API_HOST: str = "https://api.github.com"
 GITHUB_API_TIMEOUT_SECONDS: int = 15
 _GITHUB_API_NETWORK_ERRORS: tuple[type[Exception], ...] = (
@@ -329,6 +331,45 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
         scw_push_enabled = True
         scw_tag_suffixes = [f"staging-{short_sha}"]
         environment = "staging"
+
+    elif event_name == "pull_request":
+        pr_label_name = env.get("PR_LABEL_NAME", "").strip()
+        if pr_label_name != PREVIEW_LABEL_NAME:
+            raise CDWorkflowError(
+                f"Refusing pull_request trigger for label '{pr_label_name}': "
+                f"expected '{PREVIEW_LABEL_NAME}' (fail-closed)."
+            )
+
+        pr_head_repo = env.get("PR_HEAD_REPO", "").strip()
+        if not repository or not pr_head_repo or pr_head_repo != repository:
+            raise CDWorkflowError(
+                f"Refusing pull_request trigger from external or unknown repository "
+                f"'{pr_head_repo}' (expected '{repository}', fail-closed)."
+            )
+
+        raw_pr_number = env.get("PR_NUMBER", "").strip()
+        if not PR_NUMBER_RE.match(raw_pr_number):
+            raise CDWorkflowError(
+                f"Invalid or missing PR_NUMBER '{raw_pr_number}': "
+                "must match ^[1-9][0-9]*$."
+            )
+
+        pr_head_sha = env.get("PR_HEAD_SHA", "").strip()
+        if pr_head_sha:
+            if not GIT_SHA_RE.match(pr_head_sha):
+                raise CDWorkflowError(
+                    f"Invalid PR_HEAD_SHA '{pr_head_sha}': "
+                    "expected 40-char hex commit SHA."
+                )
+            tag_short_sha = pr_head_sha[:7]
+        else:
+            tag_short_sha = short_sha
+
+        selected_specs = [spec for spec in COMPONENT_CATALOG if spec.is_core]
+        ghcr_push_enabled = False
+        scw_push_enabled = True
+        scw_tag_suffixes = [f"pr-{raw_pr_number}-{tag_short_sha}"]
+        environment = f"pr-{raw_pr_number}"
 
     elif event_name == "workflow_dispatch":
         push_to_scaleway = (

@@ -146,7 +146,7 @@ docker build --platform linux/amd64 -f document-ia-auto-scaler/Dockerfile -t doc
 
 CD orchestration and Scaleway Container Registry retention are modularized across shared stdlib Python scripts and a reusable GitHub Actions workflow to eliminate YAML duplication and keep all planning, release-note, and retention logic covered by `ruff`, `pyright`, and `pytest`:
 
-- [`.github/workflows/document-ia-cd.yml`](../.github/workflows/document-ia-cd.yml): Multi-environment CD pipeline (`release`, `push` on `sandbox`/`develop`, and `workflow_dispatch`).
+- [`.github/workflows/document-ia-cd.yml`](../.github/workflows/document-ia-cd.yml): Multi-environment CD pipeline (`release`, `push` on `sandbox`/`develop`, `pull_request` labeled `build-preview` on internal PRs, and `workflow_dispatch`).
 - [`.github/workflows/_scw-registry-prune.yml`](../.github/workflows/_scw-registry-prune.yml): Reusable `workflow_call` workflow encapsulating Scaleway registry pruning (`contents: read`, sparse checkout pinned to the trusted default branch via `inputs.script_ref || github.event.repository.default_branch`, fail-closed checks, and Step Summary).
 - [`.github/workflows/registry-cleanup.yml`](../.github/workflows/registry-cleanup.yml): Automated cleanup on closed internal PRs (`pull_request: types: [closed]`), weekly TTL safety net (`schedule: "0 4 * * 0"`), and manual `workflow_dispatch` (default `dry_run: true`).
 - [`scripts/cd_workflow_tools.py`](../scripts/cd_workflow_tools.py): Zero-dependency Python stdlib CLI powering the `plan` dynamic-matrix job and `update-release-notes`.
@@ -154,10 +154,10 @@ CD orchestration and Scaleway Container Registry retention are modularized acros
 
 ```mermaid
 flowchart TD
-    TRIG["Triggers: release (released) / push (sandbox, develop) / workflow_dispatch"] --> PLAN
+    TRIG["Triggers: release (released) / push (sandbox, develop) / pull_request (labeled: build-preview, internal PRs) / workflow_dispatch"] --> PLAN
 
     subgraph PLAN["Job 1: plan (~10s)<br/>permissions: contents: read, pull-requests: read"]
-        P1["scripts/cd_workflow_tools.py plan<br/>- Semver v* & origin/main ancestry (release)<br/>- PR auto-detection or pr_number check (dispatch)<br/>- Fail-fast SCW_REGISTRY_ENDPOINT & SCW_REGISTRY_SECRET_KEY check<br/>- Dynamic matrix (4, 5, or 6 images)"]
+        P1["scripts/cd_workflow_tools.py plan<br/>- Semver v* & origin/main ancestry (release)<br/>- Label build-preview + internal repo + PR head SHA check (pull_request)<br/>- PR auto-detection or pr_number check (dispatch)<br/>- Fail-fast SCW_REGISTRY_ENDPOINT & SCW_REGISTRY_SECRET_KEY check<br/>- Dynamic matrix (4, 5, or 6 images)"]
     end
 
     PLAN -->|"strategy.matrix: fromJson(needs.plan.outputs.matrix)"| BUILD
@@ -171,6 +171,7 @@ flowchart TD
 
     BUILD -->|"if: success() && release"| REL["Job 3a: update-release-notes<br/>permissions: contents: write<br/>(scripts/cd_workflow_tools.py update-release-notes)"]
     BUILD -->|"if: success() && push develop"| PRUNE["Job 3b: prune-staging<br/>uses: ./.github/workflows/_scw-registry-prune.yml<br/>(mode: staging, keep_staging: 2)"]
+    BUILD -->|"if: always() && pull_request && plan succeeded"| RMLBL["Job 3c: remove-preview-label<br/>permissions: pull-requests: write<br/>(gh pr edit --remove-label build-preview)"]
 
     CL["registry-cleanup.yml<br/>(PR closed / weekly cron / manual)"] -->|"uses: ./.github/workflows/_scw-registry-prune.yml"| RW["_scw-registry-prune.yml<br/>-> scripts/prune_scw_registry.py"]
 ```
@@ -184,10 +185,11 @@ Let `short_sha` be the first 7 hex characters of `GITHUB_SHA` and `sha12` the fi
 | `release` (`released`) | **6** (`api`, `worker`, `remove-ppi`, `replicate-analytics`, `evals`, `auto-scaler`) | **6** (`<tag>`, `sha-<12>`, `latest`) | **5** (`!= auto-scaler`) | `<release_tag>`, `sha-<12>` *(never `:latest`)* | `update-release-notes` |
 | `push` on `sandbox` | **4** (`api`, `worker`, `remove-ppi`, `replicate-analytics`) | No | **4** | `sandbox-<short_sha>` | None *(protected)* |
 | `push` on `develop` | **4** (`api`, `worker`, `remove-ppi`, `replicate-analytics`) | No | **4** | `staging-<short_sha>` | `prune-staging` (`keep=2`) |
+| `pull_request` (`labeled: build-preview`, internal PRs only) | **4** (`api`, `worker`, `remove-ppi`, `replicate-analytics`) | No | **4** | `pr-<num>-<head_short_sha>` | `remove-preview-label` *(cleaned on PR close / 7d TTL)* |
 | `workflow_dispatch` (`push_to_scaleway=true`) | **4** *(or **5** with `include_evals=true`)* | No | **4** *(or **5**)* | `pr-<num>-<short_sha>` *(auto-detected or explicit `pr_number`, fallback `pr-<short_sha>`)* | None *(cleaned on PR close / 7d TTL)* |
 | `workflow_dispatch` (`push_to_scaleway=false`) | **4** *(or **5** with `include_evals=true`)* | No | No | *(dry-run verification only)* | None |
 
-> Using `workflow_dispatch` instead of `pull_request_target` for manual PR image builds guarantees that external fork pull requests can never access `SCW_REGISTRY_SECRET_KEY`.
+> Using `pull_request` (`types: [labeled]`, never `pull_request_target`) gated on `github.event.pull_request.head.repo.full_name == github.repository` (and verified fail-closed in `scripts/cd_workflow_tools.py`) alongside `workflow_dispatch` guarantees that external fork pull requests can never access `SCW_REGISTRY_SECRET_KEY`.
 
 #### Repository Configuration Required for Scaleway Publishing & Retention
 
@@ -203,6 +205,7 @@ All workflows enforce `permissions: {}` at root, zero `${{ ... }}` interpolation
 1. **Dynamic Matrix Planning & Fail-Fast Guardrails (`plan` -> `scripts/cd_workflow_tools.py plan`)**:
    - Runs once per workflow execution (`permissions: { contents: read, pull-requests: read }`) to avoid spawning unnecessary runners for `evals` and `auto-scaler` outside production releases.
    - On `release`, enforces lowercase semver (`^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`) and `origin/main` ancestry via `git merge-base --is-ancestor`, failing closed otherwise.
+   - On `pull_request` (`types: [labeled]`), gated at the job level by `github.event.label.name == 'build-preview' && github.event.pull_request.head.repo.full_name == github.repository` and enforced fail-closed inside `compute_plan()` (verifying `PR_LABEL_NAME == 'build-preview'`, `PR_HEAD_REPO == GITHUB_REPOSITORY`, `PR_NUMBER` against `^[1-9][0-9]*$`, and `PR_HEAD_SHA` against 40-char hex SHA) to emit the 4 core images tagged `pr-<num>-<head_short_sha>`.
    - On `workflow_dispatch`, validates an explicit `pr_number` (`^[1-9][0-9]*$`) or auto-detects a unique open PR on the current branch via the GitHub REST API (falling back to `pr-<short_sha>`).
    - Validates `SCW_REGISTRY_ENDPOINT` and `SCW_REGISTRY_SECRET_KEY` fail-fast whenever at least one matrix image targets Scaleway.
 2. **Build, Hardening, Verification & Dual-Registry Push (`build-verify-and-publish`)**:
@@ -212,7 +215,10 @@ All workflows enforce `permissions: {}` at root, zero `${{ ... }}` interpolation
 3. **Automated Release Enrichment (`update-release-notes` -> `scripts/cd_workflow_tools.py update-release-notes`)**:
    - Runs only on `success() && github.event_name == 'release'`; it is the **only** job granted `permissions: { contents: write }` (using sparse-checkout on `scripts/cd_workflow_tools.py` with `persist-credentials: false`).
    - Downloads all 6 `inventory-*` artifacts, verifies component completeness and `git_sha` consistency, generates `dist/release-images-inventory.json`, idempotently updates the GitHub Release body between `<!-- document-ia-cd-images:start -->` and `<!-- document-ia-cd-images:end -->`, and uploads `release-images-inventory.json` (`--clobber`).
-4. **Scaleway Container Registry Retention (`scripts/prune_scw_registry.py` & `_scw-registry-prune.yml`)**:
+4. **Automatic Preview Label Removal (`remove-preview-label`)**:
+   - Isolated post-execution job running on `always() && github.event_name == 'pull_request' && needs.plan.result == 'success'`.
+   - Granted strictly `permissions: { pull-requests: write }` with no repository checkout, removing the `build-preview` label via `gh pr edit "${PR_NUMBER}" --remove-label "build-preview" || true` so reviewers or authors can re-trigger a preview build on subsequent commits with a single click.
+5. **Scaleway Container Registry Retention (`scripts/prune_scw_registry.py` & `_scw-registry-prune.yml`)**:
    - **Trusted script checkout**: `_scw-registry-prune.yml` checks out `scripts/prune_scw_registry.py` from `inputs.script_ref || github.event.repository.default_branch` (with `persist-credentials: false`), ensuring `cleanup-pr` on closed PRs always executes the reviewed script from the protected default branch rather than unreviewed PR code.
    - **HTTP redirect blocking**: `ScalewayRegistryClient` uses a custom `OpenerDirector` with `_NoRedirectHandler` that fails closed on any 3xx redirect so the `X-Auth-Token` header is never forwarded to another origin.
    - **Strict image allowlist**: Only touches the 5 Document IA images (`document-ia-api`, `document-ia-worker`, `document-ia-remove-ppi`, `document-ia-replicate-analytics`, `document-ia-evals`) within the exact matching namespace (`registry-documentia-shared`); `metabase` and any other registry image are never queried for deletion.

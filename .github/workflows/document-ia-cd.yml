@@ -7,6 +7,8 @@ on:
     branches:
       - sandbox
       - develop
+  pull_request:
+    types: [labeled]
   workflow_dispatch:
     inputs:
       push_to_scaleway:
@@ -36,6 +38,10 @@ env:
 jobs:
   plan:
     name: Plan CD Matrix & Validate Guardrails
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.label.name == 'build-preview' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -60,6 +66,10 @@ jobs:
           INPUT_PUSH_TO_SCALEWAY: ${{ inputs.push_to_scaleway }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
           INPUT_INCLUDE_EVALS: ${{ inputs.include_evals }}
+          PR_LABEL_NAME: ${{ github.event.label.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -506,3 +516,21 @@ jobs:
       scw_registry_endpoint: ${{ vars.SCW_REGISTRY_ENDPOINT }}
     secrets:
       SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
+
+  remove-preview-label:
+    name: Remove build-preview label
+    needs: [plan, build-verify-and-publish]
+    if: ${{ always() && github.event_name == 'pull_request' && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Remove build-preview label from PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh pr edit "${PR_NUMBER}" --remove-label "build-preview" || true
