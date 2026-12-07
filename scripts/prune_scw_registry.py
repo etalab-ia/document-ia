@@ -258,6 +258,27 @@ def _md_code(value: str) -> str:
     return f"`{sanitized}`"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP redirects so X-Auth-Token is never forwarded."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Redirects are disabled for Scaleway Registry API requests",
+            headers,
+            fp,
+        )
+
+
 class ScalewayRegistryClient:
     """Minimal stdlib HTTP client for Scaleway Container Registry API v1."""
 
@@ -271,17 +292,20 @@ class ScalewayRegistryClient:
         backoff_base: float = DEFAULT_BACKOFF_SECONDS,
         max_pages: int = DEFAULT_MAX_PAGES,
         page_size: int = DEFAULT_PAGE_SIZE,
+        opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
         if not REGION_RE.match(region):
             raise ValueError(f"Invalid Scaleway region '{region}'.")
         if not secret_key or not secret_key.strip():
             raise ValueError("SCW_REGISTRY_SECRET_KEY must be a non-empty string.")
+        if timeout <= 0:
+            raise ValueError("timeout must be > 0.")
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1.")
         if max_pages < 1:
             raise ValueError("max_pages must be >= 1.")
-        if page_size < 1:
-            raise ValueError("page_size must be >= 1.")
+        if not (1 <= page_size <= 100):
+            raise ValueError("page_size must be between 1 and 100.")
 
         self.region = region
         self._secret_key = secret_key.strip()
@@ -290,6 +314,11 @@ class ScalewayRegistryClient:
         self.backoff_base = backoff_base
         self.max_pages = max_pages
         self.page_size = page_size
+        self._opener = (
+            opener
+            if opener is not None
+            else urllib.request.build_opener(_NoRedirectHandler())
+        )
 
     def __repr__(self) -> str:
         return f"ScalewayRegistryClient(region={self.region!r}, secret_key='***')"
@@ -331,7 +360,7 @@ class ScalewayRegistryClient:
         for attempt in range(1, self.max_retries + 1):
             request = urllib.request.Request(url, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                with self._opener.open(request, timeout=self.timeout) as response:
                     raw_body = response.read()
                     if not raw_body:
                         return {}
@@ -397,13 +426,12 @@ class ScalewayRegistryClient:
                     results.append(cast(dict[str, Any], item))
 
             total_count = payload.get("total_count")
-            if len(items) < self.page_size:
+            if not items:
                 return results
-            if (
-                isinstance(total_count, int)
-                and not isinstance(total_count, bool)
-                and len(results) >= total_count
-            ):
+            if isinstance(total_count, int) and not isinstance(total_count, bool):
+                if len(results) >= total_count:
+                    return results
+            elif len(items) < self.page_size:
                 return results
 
         raise ScalewayRegistryError(
@@ -634,6 +662,8 @@ def execute_prune(
     if mode == "pr-closed" and (pr_number is None or pr_number < 1):
         raise ValueError("--pr-number must be a positive integer in 'pr-closed' mode.")
 
+    if now is not None and now.tzinfo is None:
+        raise ValueError("now must be timezone-aware.")
     effective_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     namespace_id = client.get_namespace_id(namespace)
     images = client.list_allowed_images(namespace_id)
@@ -663,8 +693,10 @@ def execute_prune(
             if dry_run:
                 stats.would_delete_tags.append(candidate.tag_name)
                 print(
-                    f"[DRY-RUN] Would delete {candidate.image_name}:{candidate.tag_name} "
-                    f"({candidate.reason})"
+                    _sanitize_gha_message(
+                        f"[DRY-RUN] Would delete {candidate.image_name}:{candidate.tag_name} "
+                        f"({candidate.reason})"
+                    )
                 )
             else:
                 deleted = client.delete_tag(
@@ -673,14 +705,18 @@ def execute_prune(
                 if deleted:
                     stats.deleted_tags.append(candidate.tag_name)
                     print(
-                        f"[DELETED] {candidate.image_name}:{candidate.tag_name} "
-                        f"({candidate.reason})"
+                        _sanitize_gha_message(
+                            f"[DELETED] {candidate.image_name}:{candidate.tag_name} "
+                            f"({candidate.reason})"
+                        )
                     )
                 else:
                     stats.already_deleted_tags.append(candidate.tag_name)
                     print(
-                        f"[ALREADY-DELETED] {candidate.image_name}:{candidate.tag_name} "
-                        f"({candidate.reason})"
+                        _sanitize_gha_message(
+                            f"[ALREADY-DELETED] {candidate.image_name}:{candidate.tag_name} "
+                            f"({candidate.reason})"
+                        )
                     )
 
         report.images.append(stats)

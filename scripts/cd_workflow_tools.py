@@ -17,6 +17,7 @@ Zero third-party dependencies (Python 3.12+ stdlib only).
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -25,7 +26,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Mapping, cast
+from typing import Any, cast
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,7 +35,7 @@ SEMVER_TAG_RE: re.Pattern[str] = re.compile(
     r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$"
 )
 SCW_ENDPOINT_RE: re.Pattern[str] = re.compile(
-    r"^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9._/-]*$"
+    r"^rg\.[a-z0-9-]+\.scw\.cloud/[a-z0-9][a-z0-9._-]*$"
 )
 PR_NUMBER_RE: re.Pattern[str] = re.compile(r"^[1-9][0-9]*$")
 GIT_SHA_RE: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -152,7 +153,7 @@ def validate_scw_endpoint(endpoint: str) -> str:
         )
     if not SCW_ENDPOINT_RE.match(cleaned) or cleaned.endswith("/") or "//" in cleaned:
         raise CDWorkflowError(
-            "SCW_REGISTRY_ENDPOINT is malformed: expected '<registry-host>/<namespace>' "
+            "SCW_REGISTRY_ENDPOINT is malformed: expected 'rg.<region>.scw.cloud/<namespace>' "
             "without scheme, double slashes, or trailing slash."
         )
     return cleaned.split("/", 1)[0]
@@ -415,12 +416,13 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
             ghcr_should_push = "false"
 
         if scw_push_enabled and spec.scw_supported:
+            scw_image_repo = f"{scw_endpoint}/{spec.artifact}"
             scw_tags = ",".join(
-                f"{scw_endpoint}/{spec.artifact}:{suffix}"
-                for suffix in scw_tag_suffixes
+                f"{scw_image_repo}:{suffix}" for suffix in scw_tag_suffixes
             )
             scw_should_push = "true"
         else:
+            scw_image_repo = ""
             scw_tags = ""
             scw_should_push = "false"
 
@@ -435,6 +437,7 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
                 "ghcr_should_push": ghcr_should_push,
                 "ghcr_tags": ghcr_tags,
                 "scw_should_push": scw_should_push,
+                "scw_image_repo": scw_image_repo,
                 "scw_tags": scw_tags,
             }
         )
@@ -503,8 +506,16 @@ def load_component_inventories(
                 f"expected '{git_sha}', got '{data.get('git_sha')}'."
             )
         artifact: object = data.get("artifact")
-        if isinstance(artifact, str):
-            inventories[artifact] = data
+        role: object = data.get("role")
+        if not isinstance(artifact, str) or not artifact.strip():
+            raise CDWorkflowError(
+                f"Inventory '{path.name}' is missing a valid 'artifact' field."
+            )
+        if not isinstance(role, str) or not role.strip():
+            raise CDWorkflowError(
+                f"Inventory '{path.name}' is missing a valid 'role' field."
+            )
+        inventories[artifact] = data
 
     missing = [name for name in EXPECTED_RELEASE_COMPONENTS if name not in inventories]
     if missing:
@@ -636,12 +647,18 @@ def update_release_notes(
 
     section_block = render_release_section(release_tag, ordered_components)
 
-    view_proc = subprocess.run(
-        ["gh", "release", "view", release_tag, "--json", "body"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        view_proc = subprocess.run(
+            ["gh", "release", "view", release_tag, "--json", "body"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise CDWorkflowError(
+            f"Failed to read GitHub Release '{release_tag}': "
+            f"{exc.stderr.strip() or exc.returncode}"
+        ) from None
     raw_body_payload: object = json.loads(view_proc.stdout or "{}")
     raw_body: object = (
         cast(dict[str, Any], raw_body_payload).get("body")

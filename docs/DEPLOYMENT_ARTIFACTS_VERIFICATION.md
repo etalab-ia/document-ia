@@ -147,10 +147,10 @@ docker build --platform linux/amd64 -f document-ia-auto-scaler/Dockerfile -t doc
 CD orchestration and Scaleway Container Registry retention are modularized across shared stdlib Python scripts and a reusable GitHub Actions workflow to eliminate YAML duplication and keep all planning, release-note, and retention logic covered by `ruff`, `pyright`, and `pytest`:
 
 - [`.github/workflows/document-ia-cd.yml`](../.github/workflows/document-ia-cd.yml): Multi-environment CD pipeline (`release`, `push` on `sandbox`/`develop`, and `workflow_dispatch`).
-- [`.github/workflows/_scw-registry-prune.yml`](../.github/workflows/_scw-registry-prune.yml): Reusable `workflow_call` workflow encapsulating Scaleway registry pruning (`contents: read`, sparse checkout, fail-closed checks, and Step Summary).
+- [`.github/workflows/_scw-registry-prune.yml`](../.github/workflows/_scw-registry-prune.yml): Reusable `workflow_call` workflow encapsulating Scaleway registry pruning (`contents: read`, sparse checkout pinned to the trusted default branch via `inputs.script_ref || github.event.repository.default_branch`, fail-closed checks, and Step Summary).
 - [`.github/workflows/registry-cleanup.yml`](../.github/workflows/registry-cleanup.yml): Automated cleanup on closed internal PRs (`pull_request: types: [closed]`), weekly TTL safety net (`schedule: "0 4 * * 0"`), and manual `workflow_dispatch` (default `dry_run: true`).
 - [`scripts/cd_workflow_tools.py`](../scripts/cd_workflow_tools.py): Zero-dependency Python stdlib CLI powering the `plan` dynamic-matrix job and `update-release-notes`.
-- [`scripts/prune_scw_registry.py`](../scripts/prune_scw_registry.py): Zero-dependency Python stdlib client for Scaleway Container Registry API v1 with double fail-closed allowlists.
+- [`scripts/prune_scw_registry.py`](../scripts/prune_scw_registry.py): Zero-dependency Python stdlib client for Scaleway Container Registry API v1 with double fail-closed allowlists and HTTP redirect blocking (`_NoRedirectHandler`) to protect `X-Auth-Token`.
 
 ```mermaid
 flowchart TD
@@ -193,7 +193,7 @@ Let `short_sha` be the first 7 hex characters of `GITHUB_SHA` and `sha12` the fi
 
 | GitHub Setting | Name | Example / Format | Security / Fail-Closed Behavior |
 | :--- | :--- | :--- | :--- |
-| Repository Variable | `SCW_REGISTRY_ENDPOINT` | `rg.fr-par.scw.cloud/registry-documentia-shared` | Must match `<host>/<namespace>` without `http(s)://`, `//`, or trailing `/`. Empty or malformed values abort the `plan` or `prune` job (`exit 1`) before any Docker build or push. |
+| Repository Variable | `SCW_REGISTRY_ENDPOINT` | `rg.fr-par.scw.cloud/registry-documentia-shared` | Must strictly match the Scaleway host allowlist `rg.<region>.scw.cloud/<namespace>` (without `http(s)://`, `//`, extra path segments, or trailing `/`) to prevent `SCW_REGISTRY_SECRET_KEY` exfiltration to third-party registries. Empty or malformed values abort the `plan` or `prune` job (`exit 1`) before any Docker build or push. |
 | Repository Secret | `SCW_REGISTRY_SECRET_KEY` | Scaleway IAM API secret key (`ContainerRegistryFullAccess` on `fr-par`, `username: nologin`) | Checked as non-empty in `plan` (fail-fast before builds/GHCR push) and in `_scw-registry-prune.yml`. Passed only via environment variables, never CLI args, and never echoed or logged (redacted from HTTP errors). Docker credentials are automatically logged out by `docker/login-action`. |
 
 #### Execution Stages & Least-Privilege Controls
@@ -213,6 +213,8 @@ All workflows enforce `permissions: {}` at root, zero `${{ ... }}` interpolation
    - Runs only on `success() && github.event_name == 'release'`; it is the **only** job granted `permissions: { contents: write }` (using sparse-checkout on `scripts/cd_workflow_tools.py` with `persist-credentials: false`).
    - Downloads all 6 `inventory-*` artifacts, verifies component completeness and `git_sha` consistency, generates `dist/release-images-inventory.json`, idempotently updates the GitHub Release body between `<!-- document-ia-cd-images:start -->` and `<!-- document-ia-cd-images:end -->`, and uploads `release-images-inventory.json` (`--clobber`).
 4. **Scaleway Container Registry Retention (`scripts/prune_scw_registry.py` & `_scw-registry-prune.yml`)**:
+   - **Trusted script checkout**: `_scw-registry-prune.yml` checks out `scripts/prune_scw_registry.py` from `inputs.script_ref || github.event.repository.default_branch` (with `persist-credentials: false`), ensuring `cleanup-pr` on closed PRs always executes the reviewed script from the protected default branch rather than unreviewed PR code.
+   - **HTTP redirect blocking**: `ScalewayRegistryClient` uses a custom `OpenerDirector` with `_NoRedirectHandler` that fails closed on any 3xx redirect so the `X-Auth-Token` header is never forwarded to another origin.
    - **Strict image allowlist**: Only touches the 5 Document IA images (`document-ia-api`, `document-ia-worker`, `document-ia-remove-ppi`, `document-ia-replicate-analytics`, `document-ia-evals`) within the exact matching namespace (`registry-documentia-shared`); `metabase` and any other registry image are never queried for deletion.
    - **Strict deletable-tag allowlist (double fail-closed guard)**: Only `staging-*` and `pr-*` tags can ever be deleted; `v*`, `sandbox-*`, `sha-*`, `latest`, and unknown tags are unconditionally protected both during candidate selection and by a final pre-`DELETE` assertion. Tags with `status == "deleting"` or missing/invalid `created_at` timestamps are safely skipped.
    - **Three retention triggers**:

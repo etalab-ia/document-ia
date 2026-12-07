@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import ast
+from email.message import Message
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 from typing import Any
+import urllib.error
 from unittest.mock import patch
 
 import pytest
@@ -101,9 +104,11 @@ def test_plan_release_builds_6_images_pushes_6_ghcr_and_5_scw_no_latest(
         assert ":latest" in item["ghcr_tags"]
         if item["role"] == "auto-scaler":
             assert item["scw_should_push"] == "false"
+            assert item["scw_image_repo"] == ""
             assert item["scw_tags"] == ""
         else:
             assert item["scw_should_push"] == "true"
+            assert item["scw_image_repo"] == f"{TEST_SCW_ENDPOINT}/{item['artifact']}"
             assert ":v2.3.4" in item["scw_tags"]
             assert f":sha-{TEST_SHA[:12]}" in item["scw_tags"]
             assert ":latest" not in item["scw_tags"]
@@ -498,3 +503,142 @@ def test_workflow_yaml_owasp_cicd_compliance(workflow_filename: str) -> None:
                     f"{workflow_filename} job '{job_name}' step #{idx} "
                     "contains forbidden `${{` interpolation inside `run:`."
                 )
+
+
+@pytest.mark.parametrize(
+    "bad_endpoint",
+    [
+        "ghcr.io/etalab-ia",
+        "evil.example.com/ns",
+        "rg.fr-par.scw.cloud/ns/extra",
+        "rg..scw.cloud/ns",
+        "rg.fr-par.scw.cloud.evil.test/ns",
+    ],
+)
+def test_plan_rejects_non_scaleway_registry_host(
+    cd_mod: Any, bad_endpoint: str
+) -> None:
+    """SEC-02: reject any non-Scaleway host or extra path segment."""
+    with pytest.raises(
+        cd_mod.CDWorkflowError, match=r"rg\.<region>\.scw\.cloud/<namespace>"
+    ):
+        cd_mod.validate_scw_endpoint(bad_endpoint)
+
+    env = _base_env(
+        GITHUB_EVENT_NAME="push",
+        GITHUB_REF="refs/heads/develop",
+        SCW_REGISTRY_ENDPOINT=bad_endpoint,
+    )
+    with pytest.raises(
+        cd_mod.CDWorkflowError, match=r"rg\.<region>\.scw\.cloud/<namespace>"
+    ):
+        cd_mod.compute_plan(env)
+
+
+def test_detect_open_pr_number_handles_multiple_prs_http_errors_and_never_leaks_token(
+    cd_mod: Any,
+) -> None:
+    secret_token = "ghs_super_secret_token_must_never_leak_999"
+
+    # Multiple open PRs -> fallback + notice without token
+    with patch(
+        "urllib.request.urlopen",
+        return_value=_FakeHTTPResponse([{"number": 10}, {"number": 11}]),
+    ):
+        pr_num, notice = cd_mod.detect_open_pr_number(
+            "etalab-ia/document-ia", "feat/multi", secret_token
+        )
+    assert pr_num is None
+    assert notice is not None
+    assert "Multiple (2)" in notice
+    assert secret_token not in notice
+
+    # HTTP error -> fallback + notice without token
+    http_err = urllib.error.HTTPError(
+        url="https://api.github.com/repos/etalab-ia/document-ia/pulls",
+        code=403,
+        msg=f"Forbidden ({secret_token})",
+        hdrs=Message(),
+        fp=io.BytesIO(b'{"message": "rate limit"}'),
+    )
+    with patch("urllib.request.urlopen", side_effect=http_err):
+        pr_num, notice = cd_mod.detect_open_pr_number(
+            "etalab-ia/document-ia", "feat/http-err", secret_token
+        )
+    assert pr_num is None
+    assert notice is not None
+    assert "HTTP 403" in notice
+    assert secret_token not in notice
+
+    # Network URLError -> fallback + notice without token
+    url_err = urllib.error.URLError(f"connection failed with {secret_token}")
+    with patch("urllib.request.urlopen", side_effect=url_err):
+        pr_num, notice = cd_mod.detect_open_pr_number(
+            "etalab-ia/document-ia", "feat/net-err", secret_token
+        )
+    assert pr_num is None
+    assert notice is not None
+    assert "could not complete" in notice
+    assert secret_token not in notice
+
+
+def test_update_release_notes_validates_role_and_propagates_gh_view_stderr(
+    cd_mod: Any, tmp_path: Path
+) -> None:
+    """QUAL-03: missing role fails closed and gh release view stderr is surfaced."""
+    inv_dir = tmp_path / "inventory"
+    _write_all_6_inventories(inv_dir, cd_mod)
+
+    # Remove 'role' from one component inventory
+    api_inv_path = inv_dir / "document-ia-api-inventory.json"
+    api_payload = json.loads(api_inv_path.read_text(encoding="utf-8"))
+    del api_payload["role"]
+    api_inv_path.write_text(json.dumps(api_payload), encoding="utf-8")
+
+    with pytest.raises(cd_mod.CDWorkflowError, match="missing a valid 'role' field"):
+        cd_mod.load_component_inventories(inv_dir, TEST_SHA)
+
+    # Restore inventories and simulate gh release view failure with stderr
+    _write_all_6_inventories(inv_dir, cd_mod)
+    view_err = subprocess.CalledProcessError(
+        returncode=1,
+        cmd=["gh", "release", "view", "v1.0.0", "--json", "body"],
+        stderr="release not found on GitHub",
+    )
+    with patch("subprocess.run", side_effect=view_err):
+        with pytest.raises(cd_mod.CDWorkflowError, match="release not found on GitHub"):
+            cd_mod.update_release_notes(
+                {"RELEASE_TAG": "v1.0.0", "GITHUB_SHA": TEST_SHA},
+                inventory_dir=inv_dir,
+                consolidated_path=tmp_path / "out.json",
+                body_path=tmp_path / "body.md",
+            )
+
+
+def test_scw_registry_prune_checks_out_trusted_default_branch() -> None:
+    """SEC-01: _scw-registry-prune.yml must check out scripts/prune_scw_registry.py from a trusted ref."""
+    workflow_path = WORKFLOWS_DIR / "_scw-registry-prune.yml"
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    triggers = data.get("on") if "on" in data else data.get(True)
+    assert isinstance(triggers, dict)
+
+    inputs = triggers["workflow_call"]["inputs"]
+    assert "script_ref" in inputs
+    assert inputs["script_ref"]["type"] == "string"
+    assert inputs["script_ref"]["required"] is False
+    assert inputs["script_ref"]["default"] == ""
+
+    steps = data["jobs"]["prune"]["steps"]
+    checkout_steps = [
+        step
+        for step in steps
+        if isinstance(step, dict)
+        and str(step.get("uses", "")).startswith("actions/checkout@")
+    ]
+    assert len(checkout_steps) == 1
+    with_block = checkout_steps[0]["with"]
+    assert (
+        with_block.get("ref")
+        == "${{ inputs.script_ref || github.event.repository.default_branch }}"
+    )
+    assert with_block.get("persist-credentials") is False

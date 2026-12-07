@@ -10,6 +10,8 @@ import sys
 from typing import Any
 import urllib.error
 import urllib.parse
+import urllib.request
+import urllib.response
 from unittest.mock import patch
 
 import pytest
@@ -243,7 +245,7 @@ def test_ttl_never_deletes_protected_tags_or_metabase_even_over_365_days(
         raise AssertionError(f"Unexpected request: {method} {req.full_url}")
 
     client = prune_mod.ScalewayRegistryClient(region="fr-par", secret_key=TEST_SECRET)
-    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=fake_urlopen):
         report = prune_mod.execute_prune(
             client,
             namespace="registry-documentia-shared",
@@ -344,7 +346,7 @@ def test_staging_keep_2_with_multipage_pagination_and_deterministic_sort(
     client = prune_mod.ScalewayRegistryClient(
         region="fr-par", secret_key=TEST_SECRET, page_size=2
     )
-    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=fake_urlopen):
         report = prune_mod.execute_prune(
             client, namespace="ns", mode="staging", keep_staging=2, now=now
         )
@@ -455,7 +457,7 @@ def test_dry_run_issues_zero_delete_calls_and_generates_summary(
     monkeypatch.setenv("SCW_REGISTRY_SECRET_KEY", TEST_SECRET)
     monkeypatch.setenv("SCW_REGISTRY_ENDPOINT", TEST_ENDPOINT)
 
-    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=fake_urlopen):
         rc = prune_mod.main(
             [
                 "--mode",
@@ -520,7 +522,7 @@ def test_http_retries_429_5xx_and_idempotent_404_on_delete(prune_mod: Any) -> No
         region="fr-par", secret_key=TEST_SECRET, max_retries=3, backoff_base=0.0
     )
     with (
-        patch("urllib.request.urlopen", side_effect=flaky_urlopen),
+        patch.object(urllib.request.OpenerDirector, "open", side_effect=flaky_urlopen),
         patch("time.sleep", return_value=None),
     ):
         ns_id = client.get_namespace_id("ns")
@@ -528,7 +530,9 @@ def test_http_retries_429_5xx_and_idempotent_404_on_delete(prune_mod: Any) -> No
     assert attempts["count"] == 3
 
     # 404 on DELETE is idempotent and returns False
-    with patch("urllib.request.urlopen", side_effect=_make_http_error(404)):
+    with patch.object(
+        urllib.request.OpenerDirector, "open", side_effect=_make_http_error(404)
+    ):
         deleted = client.delete_tag("document-ia-api", "tag-gone", "staging-abcdef1")
     assert deleted is False
 
@@ -551,7 +555,7 @@ def test_rejects_dangerous_image_id_and_tag_id_before_url_construction(
     prune_mod: Any, bad_id: str
 ) -> None:
     client = prune_mod.ScalewayRegistryClient(region="fr-par", secret_key=TEST_SECRET)
-    with patch("urllib.request.urlopen") as mock_open:
+    with patch.object(urllib.request.OpenerDirector, "open") as mock_open:
         with pytest.raises(prune_mod.ScalewayRegistryError, match="Invalid Scaleway"):
             client.list_image_tags(bad_id)
         with pytest.raises(prune_mod.ScalewayRegistryError, match="Invalid Scaleway"):
@@ -568,14 +572,16 @@ def test_secret_never_leaks_in_repr_exceptions_or_cli_output(
     assert TEST_SECRET not in repr(client)
 
     # HTTP error never leaks token
-    with patch("urllib.request.urlopen", side_effect=_make_http_error(403)):
+    with patch.object(
+        urllib.request.OpenerDirector, "open", side_effect=_make_http_error(403)
+    ):
         with pytest.raises(prune_mod.ScalewayRegistryError) as exc_info:
             client.get_namespace_id("ns")
     assert TEST_SECRET not in str(exc_info.value)
 
     # Network error that echoes token is redacted
     url_err = urllib.error.URLError(f"proxy error with {TEST_SECRET}")
-    with patch("urllib.request.urlopen", side_effect=url_err):
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=url_err):
         with pytest.raises(prune_mod.ScalewayRegistryError) as net_exc:
             client.get_namespace_id("ns")
     assert TEST_SECRET not in str(net_exc.value)
@@ -589,3 +595,133 @@ def test_secret_never_leaks_in_repr_exceptions_or_cli_output(
     assert "SCW_REGISTRY_SECRET_KEY" in captured.err
     assert TEST_SECRET not in captured.err
     assert TEST_SECRET not in captured.out
+
+
+def test_paginate_continues_when_page_smaller_than_page_size_but_below_total_count(
+    prune_mod: Any,
+) -> None:
+    """QUAL-01: continue paginating when API returns fewer items than page_size while below total_count."""
+    seen_pages: list[int] = []
+    pages: dict[int, list[dict[str, Any]]] = {
+        1: [
+            {
+                "id": "t-1",
+                "name": "staging-1111111",
+                "status": "ready",
+                "created_at": "2026-12-07T09:00:00Z",
+            },
+            {
+                "id": "t-2",
+                "name": "staging-2222222",
+                "status": "ready",
+                "created_at": "2026-12-07T08:00:00Z",
+            },
+        ],
+        2: [
+            {
+                "id": "t-3",
+                "name": "staging-3333333",
+                "status": "ready",
+                "created_at": "2026-12-07T07:00:00Z",
+            },
+            {
+                "id": "t-4",
+                "name": "staging-4444444",
+                "status": "ready",
+                "created_at": "2026-12-07T06:00:00Z",
+            },
+        ],
+        3: [
+            {
+                "id": "t-5",
+                "name": "staging-5555555",
+                "status": "ready",
+                "created_at": "2026-12-07T05:00:00Z",
+            },
+        ],
+    }
+
+    def fake_open(req: Any, timeout: int = 30) -> _FakeHTTPResponse:
+        parsed = urllib.parse.urlparse(req.full_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        page = int(qs["page"][0])
+        seen_pages.append(page)
+        # Server caps response at 2 items/page even though client requested page_size=10
+        return _FakeHTTPResponse({"tags": pages.get(page, []), "total_count": 5})
+
+    client = prune_mod.ScalewayRegistryClient(
+        region="fr-par", secret_key=TEST_SECRET, page_size=10
+    )
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=fake_open):
+        tags = client.list_image_tags("img-1")
+
+    assert seen_pages == [1, 2, 3]
+    assert [t.id for t in tags] == ["t-1", "t-2", "t-3", "t-4", "t-5"]
+
+
+def test_client_blocks_http_redirects_to_protect_auth_header(prune_mod: Any) -> None:
+    """SEC-03: 3xx redirects must fail closed without forwarding X-Auth-Token."""
+    requested_urls: list[str] = []
+
+    class _RedirectingHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> urllib.response.addinfourl:
+            requested_urls.append(req.full_url)
+            headers = Message()
+            headers["Location"] = "https://attacker.example.com/steal-token"
+            resp = urllib.response.addinfourl(
+                io.BytesIO(b""), headers, req.full_url, code=302
+            )
+            resp.msg = "Found"
+            return resp
+
+    # Build an opener with our fake HTTPS handler + the real _NoRedirectHandler
+    opener = urllib.request.build_opener(
+        _RedirectingHTTPSHandler(),
+        prune_mod._NoRedirectHandler(),
+    )
+    client = prune_mod.ScalewayRegistryClient(
+        region="fr-par",
+        secret_key=TEST_SECRET,
+        max_retries=1,
+        backoff_base=0.0,
+        opener=opener,
+    )
+    with pytest.raises(prune_mod.ScalewayRegistryError, match="HTTP 302") as exc_info:
+        client.get_namespace_id("ns")
+
+    assert len(requested_urls) == 1
+    assert requested_urls[0].startswith("https://api.scaleway.com/")
+    assert TEST_SECRET not in str(exc_info.value)
+
+
+def test_execute_prune_rejects_naive_now_datetime(prune_mod: Any) -> None:
+    """QUAL-04: naive datetime for `now` must be rejected fail-closed."""
+    client = prune_mod.ScalewayRegistryClient(region="fr-par", secret_key=TEST_SECRET)
+    naive_now = datetime(2026, 12, 7, 10, 0, 0)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        prune_mod.execute_prune(
+            client,
+            namespace="registry-documentia-shared",
+            mode="staging",
+            now=naive_now,
+        )
+
+
+def test_client_validates_timeout_and_page_size_bounds(prune_mod: Any) -> None:
+    """QUAL-08: timeout must be > 0 and page_size must be in [1, 100]."""
+    with pytest.raises(ValueError, match="timeout"):
+        prune_mod.ScalewayRegistryClient(
+            region="fr-par", secret_key=TEST_SECRET, timeout=0
+        )
+    with pytest.raises(ValueError, match="timeout"):
+        prune_mod.ScalewayRegistryClient(
+            region="fr-par", secret_key=TEST_SECRET, timeout=-5
+        )
+    with pytest.raises(ValueError, match="page_size"):
+        prune_mod.ScalewayRegistryClient(
+            region="fr-par", secret_key=TEST_SECRET, page_size=0
+        )
+    with pytest.raises(ValueError, match="page_size"):
+        prune_mod.ScalewayRegistryClient(
+            region="fr-par", secret_key=TEST_SECRET, page_size=101
+        )

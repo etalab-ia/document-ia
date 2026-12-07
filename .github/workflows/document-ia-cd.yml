@@ -342,7 +342,7 @@ jobs:
         env:
           SCW_TAGS_CSV: ${{ matrix.scw_tags }}
           LOCAL_TAG: ${{ matrix.local_tag }}
-          ARTIFACT: ${{ matrix.artifact }}
+          SCW_IMAGE_REPO: ${{ matrix.scw_image_repo }}
         run: |
           set -euo pipefail
           IFS=',' read -ra SCW_TAGS <<< "${SCW_TAGS_CSV}"
@@ -350,7 +350,7 @@ jobs:
             docker tag "${LOCAL_TAG}" "$tag"
             docker push "$tag"
           done
-          SCW_REPO_DIGEST="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${SCW_TAGS[0]}" | grep -F "${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}@" | head -n 1 || true)"
+          SCW_REPO_DIGEST="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${SCW_TAGS[0]}" | grep -F "${SCW_IMAGE_REPO}@" | head -n 1 || true)"
           if [[ -z "${SCW_REPO_DIGEST}" ]]; then
             echo "::warning::Unable to extract Scaleway RepoDigest for ${SCW_TAGS[0]}."
           fi
