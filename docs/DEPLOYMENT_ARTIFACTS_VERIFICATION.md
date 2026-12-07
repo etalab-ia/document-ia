@@ -146,7 +146,8 @@ docker build --platform linux/amd64 -f document-ia-auto-scaler/Dockerfile -t doc
 
 CD orchestration and Scaleway Container Registry retention are modularized across shared stdlib Python scripts and a reusable GitHub Actions workflow to eliminate YAML duplication and keep all planning, release-note, PR preview comment, and retention logic covered by `ruff`, `pyright`, and `pytest`:
 
-- [`.github/workflows/document-ia-cd.yml`](../.github/workflows/document-ia-cd.yml): Multi-environment CD pipeline (`release`, `push` on `sandbox`/`develop`, `pull_request` labeled `build-preview` on internal PRs, and `workflow_dispatch`).
+- [`.github/workflows/document-ia-ci.yml`](../.github/workflows/document-ia-ci.yml): Reusable `workflow_call` full CI suite (Ruff lint/format, Pytest across all 6 subprojects, Gitleaks secret scanning, `uv` workspace lock check, and non-blocking Pyright).
+- [`.github/workflows/document-ia-cd.yml`](../.github/workflows/document-ia-cd.yml): Multi-environment CD pipeline (`release`, `push` on `sandbox`/`develop`, `pull_request` labeled `build-preview` on internal PRs, and `workflow_dispatch`), gated on the reusable CI workflow before any container build.
 - [`.github/workflows/_scw-registry-prune.yml`](../.github/workflows/_scw-registry-prune.yml): Reusable `workflow_call` workflow encapsulating Scaleway registry pruning (`contents: read`, sparse checkout pinned to the trusted default branch via `inputs.script_ref || github.event.repository.default_branch`, fail-closed checks, and Step Summary).
 - [`.github/workflows/registry-cleanup.yml`](../.github/workflows/registry-cleanup.yml): Automated cleanup on closed internal PRs (`pull_request: types: [closed]`), weekly TTL safety net (`schedule: "0 4 * * 0"`), and manual `workflow_dispatch` (default `dry_run: true`).
 - [`scripts/cd_workflow_tools.py`](../scripts/cd_workflow_tools.py): Zero-dependency Python stdlib CLI powering the `plan` dynamic-matrix job, `update-release-notes`, and `comment-pr-preview`.
@@ -160,18 +161,24 @@ flowchart TD
         P1["scripts/cd_workflow_tools.py plan<br/>- Semver v* & origin/main ancestry (release)<br/>- Label build-preview + internal repo + PR head SHA check (pull_request)<br/>- PR auto-detection or pr_number check (dispatch)<br/>- Fail-fast SCW_REGISTRY_ENDPOINT & SCW_REGISTRY_SECRET_KEY check<br/>- Dynamic matrix (4, 5, or 6 images)"]
     end
 
-    PLAN -->|"strategy.matrix: fromJson(needs.plan.outputs.matrix)"| BUILD
+    PLAN -->|"needs: [plan]"| CI
 
-    subgraph BUILD["Job 2: build-verify-and-publish (4 to 6 runners)<br/>permissions: contents: read, packages: write"]
+    subgraph CI["Job 2: ci (Mandatory CI Gate via workflow_call)<br/>uses: ./.github/workflows/document-ia-ci.yml<br/>permissions: contents: read | secrets: inherit"]
+        C1["Full CI Suite across all 6 subprojects<br/>- Ruff lint & format + Pytest (api, infra, worker, schemas, evals, auto-scaler)<br/>- Gitleaks secret scan & uv workspace lock check<br/>- Fails fast before expensive Docker/Nix builds"]
+    end
+
+    CI -->|"needs: [plan, ci]<br/>strategy.matrix: fromJson(needs.plan.outputs.matrix)"| BUILD
+
+    subgraph BUILD["Job 3: build-verify-and-publish (4 to 6 runners)<br/>permissions: contents: read, packages: write"]
         B1["Build Nix image (platforms: linux/amd64, load: true)"] --> B2["Hardening + Negative Integrity + Offline Smoke Tests"]
         B2 --> B3["Push GHCR (if ghcr_should_push == true)"]
         B3 --> B4["Push Scaleway (if scw_should_push == true — NEVER :latest)"]
         B4 --> B5["Generate JSON inventory + Step Summary + Upload artifact"]
     end
 
-    BUILD -->|"if: success() && release"| REL["Job 3a: update-release-notes<br/>permissions: contents: write<br/>(scripts/cd_workflow_tools.py update-release-notes)"]
-    BUILD -->|"if: success() && push develop"| PRUNE["Job 3b: prune-staging<br/>uses: ./.github/workflows/_scw-registry-prune.yml<br/>(mode: staging, keep_staging: 2)"]
-    BUILD -->|"if: always() && pull_request && plan succeeded"| FINPR["Job 3c: finalize-pr-preview<br/>permissions: contents: read, pull-requests: write<br/>(on build success: scripts/cd_workflow_tools.py comment-pr-preview;<br/>always: gh pr edit --remove-label build-preview)"]
+    BUILD -->|"if: success() && release"| REL["Job 4a: update-release-notes<br/>permissions: contents: write<br/>(scripts/cd_workflow_tools.py update-release-notes)"]
+    BUILD -->|"if: success() && push develop"| PRUNE["Job 4b: prune-staging<br/>uses: ./.github/workflows/_scw-registry-prune.yml<br/>(mode: staging, keep_staging: 2)"]
+    BUILD -->|"if: always() && pull_request && plan succeeded"| FINPR["Job 4c: finalize-pr-preview<br/>permissions: contents: read, pull-requests: write<br/>(on build success: scripts/cd_workflow_tools.py comment-pr-preview;<br/>always: gh pr edit --remove-label build-preview)"]
 
     CL["registry-cleanup.yml<br/>(PR closed / weekly cron / manual)"] -->|"uses: ./.github/workflows/_scw-registry-prune.yml"| RW["_scw-registry-prune.yml<br/>-> scripts/prune_scw_registry.py"]
 ```
@@ -208,18 +215,22 @@ All workflows enforce `permissions: {}` at root, zero `${{ ... }}` interpolation
    - On `pull_request` (`types: [labeled]`), gated at the job level by `github.event.label.name == 'build-preview' && github.event.pull_request.head.repo.full_name == github.repository` and enforced fail-closed inside `compute_plan()` (verifying `PR_LABEL_NAME == 'build-preview'`, `PR_HEAD_REPO == GITHUB_REPOSITORY`, `PR_NUMBER` against `^[1-9][0-9]*$`, and `PR_HEAD_SHA` against 40-char hex SHA) to emit the 4 core images tagged `pr-<num>-<head_short_sha>`.
    - On `workflow_dispatch`, validates an explicit `pr_number` (`^[1-9][0-9]*$`) or auto-detects a unique open PR on the current branch via the GitHub REST API (falling back to `pr-<short_sha>`).
    - Validates `SCW_REGISTRY_ENDPOINT` and `SCW_REGISTRY_SECRET_KEY` fail-fast whenever at least one matrix image targets Scaleway.
-2. **Build, Hardening, Verification & Dual-Registry Push (`build-verify-and-publish`)**:
-   - Environment-agnostic matrix job (`permissions: { contents: read, packages: write }`) executing `platforms: linux/amd64` Nix builds, container hardening checks, worker negative model-integrity tests, and offline smoke tests (`--network none`).
+2. **Mandatory CI Gate (`ci` -> `./.github/workflows/document-ia-ci.yml` via `workflow_call`)**:
+   - Runs immediately after `plan` (`needs: [plan]`, `permissions: { contents: read }`, `secrets: inherit`) and gates `build-verify-and-publish` (`needs: [plan, ci]`).
+   - Executes the full CI suite across all 6 subprojects (`lint-and-test`, `gitleaks`, `uv-workspace-lock`, and non-blocking `pyright`), aborting early to save CI compute time whenever any linter, test, secret scan, or lockfile check fails before expensive Docker/Nix image builds begin.
+   - On internal PR preview runs, if `ci` fails, `build-verify-and-publish` is skipped while `finalize-pr-preview` still runs to remove the `build-preview` label cleanly.
+3. **Build, Hardening, Verification & Dual-Registry Push (`build-verify-and-publish`)**:
+   - Environment-agnostic matrix job (`needs: [plan, ci]`, `permissions: { contents: read, packages: write }`) executing `platforms: linux/amd64` Nix builds, container hardening checks, worker negative model-integrity tests, and offline smoke tests (`--network none`).
    - Pushes to GHCR only when `matrix.ghcr_should_push == 'true'` and to Scaleway only when `matrix.scw_should_push == 'true'`, extracting exact registry digests with fixed-string `.RepoDigests` filtering (`grep -F`).
    - Emits per-component JSON inventories (`dist/inventory/<artifact>-inventory.json`), uploads `inventory-<artifact>`, and writes GHCR/Scaleway digests to `$GITHUB_STEP_SUMMARY`.
-3. **Automated Release Enrichment (`update-release-notes` -> `scripts/cd_workflow_tools.py update-release-notes`)**:
+4. **Automated Release Enrichment (`update-release-notes` -> `scripts/cd_workflow_tools.py update-release-notes`)**:
    - Runs only on `success() && github.event_name == 'release'`; it is the **only** job granted `permissions: { contents: write }` (using sparse-checkout on `scripts/cd_workflow_tools.py` with `persist-credentials: false`).
    - Downloads all 6 `inventory-*` artifacts, verifies component completeness and `git_sha` consistency, generates `dist/release-images-inventory.json`, idempotently updates the GitHub Release body between `<!-- document-ia-cd-images:start -->` and `<!-- document-ia-cd-images:end -->`, and uploads `release-images-inventory.json` (`--clobber`).
-4. **PR Preview Commenting & Automatic Label Removal (`finalize-pr-preview` -> `scripts/cd_workflow_tools.py comment-pr-preview`)**:
+5. **PR Preview Commenting & Automatic Label Removal (`finalize-pr-preview` -> `scripts/cd_workflow_tools.py comment-pr-preview`)**:
    - Isolated post-execution job running on `always() && github.event_name == 'pull_request' && needs.plan.result == 'success'`, granted strictly `permissions: { contents: read, pull-requests: write }`.
    - When `needs.build-verify-and-publish.result == 'success'`, performs a sparse checkout of `scripts/cd_workflow_tools.py` (`persist-credentials: false`), downloads the 4 `inventory-*` artifacts into `dist/inventory`, and runs `comment-pr-preview` to idempotently post or update (via `<!-- document-ia-cd-preview -->`) a PR comment listing each core image, its full Scaleway tag (`<endpoint>/<artifact>:pr-<N>-<head_short_sha>`), its immutable digest (`@sha256:...`), the workflow run link, and the automatic retention notice.
    - Always (`if: ${{ always() }}`) removes the `build-preview` label via `gh pr edit "${PR_NUMBER}" --remove-label "build-preview" || true` so reviewers or authors can re-trigger a preview build on subsequent commits with a single click.
-5. **Scaleway Container Registry Retention (`scripts/prune_scw_registry.py` & `_scw-registry-prune.yml`)**:
+6. **Scaleway Container Registry Retention (`scripts/prune_scw_registry.py` & `_scw-registry-prune.yml`)**:
    - **Trusted script checkout**: `_scw-registry-prune.yml` checks out `scripts/prune_scw_registry.py` from `inputs.script_ref || github.event.repository.default_branch` (with `persist-credentials: false`), ensuring `cleanup-pr` on closed PRs always executes the reviewed script from the protected default branch rather than unreviewed PR code.
    - **HTTP redirect blocking**: `ScalewayRegistryClient` uses a custom `OpenerDirector` with `_NoRedirectHandler` that fails closed on any 3xx redirect so the `X-Auth-Token` header is never forwarded to another origin.
    - **Strict image allowlist**: Only touches the 5 Document IA images (`document-ia-api`, `document-ia-worker`, `document-ia-remove-ppi`, `document-ia-replicate-analytics`, `document-ia-evals`) within the exact matching namespace (`registry-documentia-shared`); `metabase` and any other registry image are never queried for deletion.

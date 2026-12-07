@@ -6,6 +6,7 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+  workflow_call:
 
 # Aucun droit par défaut : chaque job déclare ce dont il a besoin.
 permissions: {}

@@ -1102,3 +1102,28 @@ def test_cd_workflow_pull_request_preview_label_guardrails() -> None:
     assert "comment-pr-preview" in str(comment_step.get("run", ""))
     assert "always()" in str(remove_step.get("if", ""))
     assert "--remove-label" in str(remove_step.get("run", ""))
+
+
+def test_cd_workflow_gates_builds_on_reusable_ci_workflow() -> None:
+    """Verify document-ia-ci.yml is reusable via workflow_call and gates CD builds."""
+    ci_path = WORKFLOWS_DIR / "document-ia-ci.yml"
+    ci_data = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    assert isinstance(ci_data, dict)
+    ci_triggers = ci_data.get("on") if "on" in ci_data else ci_data.get(True)
+    assert isinstance(ci_triggers, dict)
+    assert "workflow_call" in ci_triggers
+
+    cd_path = WORKFLOWS_DIR / "document-ia-cd.yml"
+    cd_data = yaml.safe_load(cd_path.read_text(encoding="utf-8"))
+    assert isinstance(cd_data, dict)
+    jobs = cd_data["jobs"]
+
+    assert "ci" in jobs
+    ci_job = jobs["ci"]
+    assert ci_job.get("uses") == "./.github/workflows/document-ia-ci.yml"
+    assert ci_job.get("needs") == ["plan"]
+    assert ci_job.get("permissions") == {"contents": "read"}
+    assert ci_job.get("secrets") == "inherit"
+
+    build_job = jobs["build-verify-and-publish"]
+    assert build_job.get("needs") == ["plan", "ci"]
