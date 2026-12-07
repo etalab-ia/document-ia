@@ -1127,3 +1127,7 @@ def test_cd_workflow_gates_builds_on_reusable_ci_workflow() -> None:
 
     build_job = jobs["build-verify-and-publish"]
     assert build_job.get("needs") == ["plan", "ci"]
+
+    # Anti-regression: reusable workflow concurrency group must differ from caller
+    # (github.workflow evaluates to the caller workflow name inside workflow_call).
+    assert ci_data["concurrency"]["group"] != cd_data["concurrency"]["group"]
