@@ -1,0 +1,500 @@
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[5]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "cd_workflow_tools.py"
+PRUNE_SCRIPT_PATH = REPO_ROOT / "scripts" / "prune_scw_registry.py"
+WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+
+TEST_SHA = "0123456789abcdef0123456789abcdef01234567"
+TEST_SCW_ENDPOINT = "rg.fr-par.scw.cloud/registry-documentia-shared"
+TEST_SCW_SECRET = "scw-secret-value-never-log-xyz"
+SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+
+
+@pytest.fixture(scope="module")
+def cd_mod() -> Any:
+    """Load `scripts/cd_workflow_tools.py` dynamically for unit tests."""
+    module_name = "cd_workflow_tools"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    spec = importlib.util.spec_from_file_location(module_name, SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: Any) -> None:
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def _base_env(**overrides: str) -> dict[str, str]:
+    env = {
+        "GITHUB_SHA": TEST_SHA,
+        "GITHUB_REPOSITORY": "etalab-ia/document-ia",
+        "REGISTRY": "ghcr.io",
+        "REGISTRY_NAMESPACE": "etalab-ia",
+        "SCW_REGISTRY_ENDPOINT": TEST_SCW_ENDPOINT,
+        "SCW_REGISTRY_SECRET_KEY": TEST_SCW_SECRET,
+    }
+    env.update(overrides)
+    return env
+
+
+@pytest.mark.parametrize("script_path", [SCRIPT_PATH, PRUNE_SCRIPT_PATH])
+def test_cd_and_prune_scripts_are_python_312_syntax_compatible(
+    script_path: Path,
+) -> None:
+    """Ensure scripts run on ubuntu-latest system python3 (Python 3.12)."""
+    source = script_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(script_path), feature_version=(3, 12))
+    assert isinstance(tree, ast.Module)
+
+
+def test_plan_release_builds_6_images_pushes_6_ghcr_and_5_scw_no_latest(
+    cd_mod: Any,
+) -> None:
+    env = _base_env(
+        GITHUB_EVENT_NAME="release",
+        GITHUB_REF="refs/tags/v2.3.4",
+        GITHUB_REF_NAME="v2.3.4",
+        RELEASE_TAG_NAME="v2.3.4",
+    )
+    ok_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    with patch("subprocess.run", return_value=ok_proc):
+        plan = cd_mod.compute_plan(env)
+
+    items = plan.matrix["include"]
+    assert len(items) == 6
+    assert plan.environment == "production"
+    assert plan.release_tag == "v2.3.4"
+    assert plan.scw_registry_host == "rg.fr-par.scw.cloud"
+
+    for item in items:
+        assert item["ghcr_should_push"] == "true"
+        assert ":v2.3.4" in item["ghcr_tags"]
+        assert f":sha-{TEST_SHA[:12]}" in item["ghcr_tags"]
+        assert ":latest" in item["ghcr_tags"]
+        if item["role"] == "auto-scaler":
+            assert item["scw_should_push"] == "false"
+            assert item["scw_tags"] == ""
+        else:
+            assert item["scw_should_push"] == "true"
+            assert ":v2.3.4" in item["scw_tags"]
+            assert f":sha-{TEST_SHA[:12]}" in item["scw_tags"]
+            assert ":latest" not in item["scw_tags"]
+
+
+def test_plan_release_rejects_invalid_tag_and_non_main_commit(cd_mod: Any) -> None:
+    bad_tag_env = _base_env(
+        GITHUB_EVENT_NAME="release",
+        RELEASE_TAG_NAME="V1.0.0",
+    )
+    with pytest.raises(cd_mod.CDWorkflowError, match="lowercase semver"):
+        cd_mod.compute_plan(bad_tag_env)
+
+    not_ancestor_env = _base_env(
+        GITHUB_EVENT_NAME="release",
+        RELEASE_TAG_NAME="v1.0.0",
+    )
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "merge-base" in cmd:
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=1, stdout="", stderr=""
+            )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        with pytest.raises(cd_mod.CDWorkflowError, match="not an ancestor"):
+            cd_mod.compute_plan(not_ancestor_env)
+
+
+@pytest.mark.parametrize(
+    ("branch", "expected_env", "expected_prefix"),
+    [
+        ("sandbox", "sandbox", "sandbox-"),
+        ("develop", "staging", "staging-"),
+    ],
+)
+def test_plan_push_sandbox_and_develop_4_core_images(
+    cd_mod: Any, branch: str, expected_env: str, expected_prefix: str
+) -> None:
+    env = _base_env(
+        GITHUB_EVENT_NAME="push",
+        GITHUB_REF=f"refs/heads/{branch}",
+        GITHUB_REF_NAME=branch,
+        GITHUB_REF_TYPE="branch",
+    )
+    plan = cd_mod.compute_plan(env)
+    items = plan.matrix["include"]
+    assert len(items) == 4
+    assert plan.environment == expected_env
+    assert plan.scw_registry_host == "rg.fr-par.scw.cloud"
+    artifacts = [item["artifact"] for item in items]
+    assert artifacts == [
+        "document-ia-api",
+        "document-ia-worker",
+        "document-ia-remove-ppi",
+        "document-ia-replicate-analytics",
+    ]
+    for item in items:
+        assert item["ghcr_should_push"] == "false"
+        assert item["scw_should_push"] == "true"
+        assert item["scw_tags"] == (
+            f"{TEST_SCW_ENDPOINT}/{item['artifact']}:{expected_prefix}{TEST_SHA[:7]}"
+        )
+
+
+def test_plan_workflow_dispatch_explicit_pr_and_invalid_pr(cd_mod: Any) -> None:
+    env = _base_env(
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        GITHUB_REF="refs/heads/feat/test",
+        GITHUB_REF_NAME="feat/test",
+        GITHUB_REF_TYPE="branch",
+        INPUT_PUSH_TO_SCALEWAY="true",
+        INPUT_PR_NUMBER="42",
+        INPUT_INCLUDE_EVALS="false",
+    )
+    plan = cd_mod.compute_plan(env)
+    assert len(plan.matrix["include"]) == 4
+    assert plan.environment == "pr-42"
+    assert all(
+        item["scw_tags"].endswith(f":pr-42-{TEST_SHA[:7]}")
+        for item in plan.matrix["include"]
+    )
+
+    for bad_pr in ("0", "-1", "abc", "42;rm -rf /", "042"):
+        bad_env = _base_env(
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            INPUT_PUSH_TO_SCALEWAY="true",
+            INPUT_PR_NUMBER=bad_pr,
+        )
+        with pytest.raises(cd_mod.CDWorkflowError, match="Invalid pr_number"):
+            cd_mod.compute_plan(bad_env)
+
+
+def test_plan_workflow_dispatch_autodetects_pr_and_falls_back(cd_mod: Any) -> None:
+    env = _base_env(
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        GITHUB_REF="refs/heads/ci/scaleway-container-registry-cd",
+        GITHUB_REF_NAME="ci/scaleway-container-registry-cd",
+        GITHUB_REF_TYPE="branch",
+        INPUT_PUSH_TO_SCALEWAY="true",
+        INPUT_PR_NUMBER="",
+        INPUT_INCLUDE_EVALS="true",
+        GH_TOKEN="ghs_test_token_do_not_log",
+    )
+    with patch(
+        "urllib.request.urlopen",
+        return_value=_FakeHTTPResponse([{"number": 307}]),
+    ):
+        plan = cd_mod.compute_plan(env)
+
+    assert len(plan.matrix["include"]) == 5
+    assert "document-ia-evals" in [i["artifact"] for i in plan.matrix["include"]]
+    assert plan.environment == "pr-307"
+    assert plan.notices == ()
+    assert all(
+        item["scw_tags"].endswith(f":pr-307-{TEST_SHA[:7]}")
+        for item in plan.matrix["include"]
+    )
+
+    # 0 open PRs -> fallback pr-<short_sha> + notice
+    with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse([])):
+        fallback_plan = cd_mod.compute_plan(env)
+    assert fallback_plan.environment == "pr"
+    assert len(fallback_plan.notices) == 1
+    assert all(
+        item["scw_tags"].endswith(f":pr-{TEST_SHA[:7]}")
+        for item in fallback_plan.matrix["include"]
+    )
+
+
+def test_plan_workflow_dispatch_dry_run_no_scw_credentials_needed(
+    cd_mod: Any,
+) -> None:
+    env = {
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_SHA": TEST_SHA,
+        "GITHUB_REF": "refs/heads/feat/dry",
+        "GITHUB_REF_NAME": "feat/dry",
+        "GITHUB_REF_TYPE": "branch",
+        "INPUT_PUSH_TO_SCALEWAY": "false",
+        "INPUT_INCLUDE_EVALS": "false",
+        "SCW_REGISTRY_ENDPOINT": "",
+        "SCW_REGISTRY_SECRET_KEY": "",
+    }
+    plan = cd_mod.compute_plan(env)
+    assert len(plan.matrix["include"]) == 4
+    assert plan.environment == "dry-run"
+    assert plan.scw_registry_host == ""
+    for item in plan.matrix["include"]:
+        assert item["ghcr_should_push"] == "false"
+        assert item["scw_should_push"] == "false"
+
+
+def test_plan_fail_fast_on_missing_or_malformed_scw_config(cd_mod: Any) -> None:
+    for bad_ep in (
+        "",
+        "https://rg.fr-par.scw.cloud/ns",
+        "rg.fr-par.scw.cloud/ns/",
+        "rg.fr-par.scw.cloud//ns",
+    ):
+        env = _base_env(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF="refs/heads/develop",
+            SCW_REGISTRY_ENDPOINT=bad_ep,
+        )
+        with pytest.raises(cd_mod.CDWorkflowError, match="SCW_REGISTRY_ENDPOINT"):
+            cd_mod.compute_plan(env)
+
+    missing_secret_env = _base_env(
+        GITHUB_EVENT_NAME="push",
+        GITHUB_REF="refs/heads/develop",
+        SCW_REGISTRY_SECRET_KEY="",
+    )
+    with pytest.raises(cd_mod.CDWorkflowError, match="SCW_REGISTRY_SECRET_KEY"):
+        cd_mod.compute_plan(missing_secret_env)
+
+
+def _write_all_6_inventories(
+    inventory_dir: Path,
+    cd_mod: Any,
+    *,
+    git_sha: str = TEST_SHA,
+    inject_dirty_chars: bool = False,
+) -> None:
+    inventory_dir.mkdir(parents=True, exist_ok=True)
+    for spec in cd_mod.COMPONENT_CATALOG:
+        image_id = "sha256:abc`def|ghi\njkl" if inject_dirty_chars else "sha256:123456"
+        payload = {
+            "artifact": spec.artifact,
+            "role": spec.role,
+            "git_sha": git_sha,
+            "image_id": image_id,
+            "published_tags": [
+                f"ghcr.io/etalab-ia/{spec.artifact}:v1.0.0",
+                f"ghcr.io/etalab-ia/{spec.artifact}:sha-{git_sha[:12]}",
+                f"ghcr.io/etalab-ia/{spec.artifact}:latest",
+            ],
+            "repo_digest": f"ghcr.io/etalab-ia/{spec.artifact}@sha256:aaaa",
+            "scw_published_tags": (
+                [
+                    f"{TEST_SCW_ENDPOINT}/{spec.artifact}:v1.0.0",
+                    f"{TEST_SCW_ENDPOINT}/{spec.artifact}:sha-{git_sha[:12]}",
+                ]
+                if spec.scw_supported
+                else []
+            ),
+            "scw_repo_digest": (
+                f"{TEST_SCW_ENDPOINT}/{spec.artifact}@sha256:bbbb"
+                if spec.scw_supported
+                else None
+            ),
+            "flake_lock_sha256": "f" * 64,
+            "uv_lock_sha256": "u" * 64,
+            "nix_runtime_store_path": "/nix/store/abc-env",
+        }
+        (inventory_dir / f"{spec.artifact}-inventory.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+
+
+def test_update_release_notes_null_body_idempotent_merge_and_sanitization(
+    cd_mod: Any, tmp_path: Path
+) -> None:
+    inv_dir = tmp_path / "inventory"
+    out_inv = tmp_path / "release-images-inventory.json"
+    out_body = tmp_path / "release-body.md"
+    summary = tmp_path / "step-summary.md"
+    _write_all_6_inventories(inv_dir, cd_mod, inject_dirty_chars=True)
+
+    calls: list[list[str]] = []
+
+    def fake_gh(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[:3] == ["gh", "release", "view"]:
+            # Test body: null handling
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout='{"body": null}', stderr=""
+            )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    env = {
+        "RELEASE_TAG": "v1.0.0",
+        "GITHUB_SHA": TEST_SHA,
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    with patch("subprocess.run", side_effect=fake_gh):
+        section = cd_mod.update_release_notes(
+            env,
+            inventory_dir=inv_dir,
+            consolidated_path=out_inv,
+            body_path=out_body,
+        )
+
+    assert out_inv.is_file()
+    consolidated = json.loads(out_inv.read_text(encoding="utf-8"))
+    assert consolidated["release_tag"] == "v1.0.0"
+    assert len(consolidated["components"]) == 6
+
+    # Sanitization: backticks, pipes, newlines escaped/stripped inside _md_code
+    assert "`sha256:abc'def\\|ghi jkl`" in section
+    assert "*N/A (replaced by KEDA)*" in section
+    assert summary.read_text(encoding="utf-8").startswith(cd_mod.START_MARKER)
+
+    # Verify idempotent merge preserves user content around markers
+    existing_body = (
+        "## Changelog\n- Fix bug\n\n"
+        f"{cd_mod.START_MARKER}\nOLD CONTENT\n{cd_mod.END_MARKER}\n\n"
+        "Footer notes."
+    )
+    merged = cd_mod.merge_release_body(existing_body, section)
+    assert "## Changelog" in merged
+    assert "Footer notes." in merged
+    assert "OLD CONTENT" not in merged
+    assert merged.count(cd_mod.START_MARKER) == 1
+    assert merged.count(cd_mod.END_MARKER) == 1
+
+    # Verify gh release upload uses --clobber
+    assert any(c[:3] == ["gh", "release", "upload"] and "--clobber" in c for c in calls)
+
+
+def test_update_release_notes_fails_closed_on_missing_component_or_sha_mismatch(
+    cd_mod: Any, tmp_path: Path
+) -> None:
+    inv_dir = tmp_path / "inventory"
+    _write_all_6_inventories(inv_dir, cd_mod)
+    (inv_dir / "document-ia-evals-inventory.json").unlink()
+
+    with pytest.raises(cd_mod.CDWorkflowError, match="Missing required component"):
+        cd_mod.load_component_inventories(inv_dir, TEST_SHA)
+
+    # Restore and corrupt git_sha
+    _write_all_6_inventories(inv_dir, cd_mod)
+    with pytest.raises(cd_mod.CDWorkflowError, match="git_sha mismatch"):
+        cd_mod.load_component_inventories(inv_dir, "f" * 40)
+
+
+@pytest.mark.parametrize("bad_sha", ["", "   ", "not-a-sha", "0123456"])
+def test_update_release_notes_rejects_empty_or_invalid_github_sha(
+    cd_mod: Any, tmp_path: Path, bad_sha: str
+) -> None:
+    inv_dir = tmp_path / "inventory"
+    _write_all_6_inventories(inv_dir, cd_mod)
+
+    with pytest.raises(cd_mod.CDWorkflowError, match="Invalid or missing GITHUB_SHA"):
+        cd_mod.update_release_notes(
+            {"RELEASE_TAG": "v1.0.0", "GITHUB_SHA": bad_sha},
+            inventory_dir=inv_dir,
+            consolidated_path=tmp_path / "out.json",
+            body_path=tmp_path / "body.md",
+        )
+
+    with pytest.raises(cd_mod.CDWorkflowError, match="Invalid or missing GITHUB_SHA"):
+        cd_mod.load_component_inventories(inv_dir, bad_sha)
+
+
+@pytest.mark.parametrize(
+    "workflow_filename",
+    [
+        "document-ia-cd.yml",
+        "_scw-registry-prune.yml",
+        "registry-cleanup.yml",
+    ],
+)
+def test_workflow_yaml_owasp_cicd_compliance(workflow_filename: str) -> None:
+    workflow_path = WORKFLOWS_DIR / workflow_filename
+    assert workflow_path.is_file(), f"Missing workflow {workflow_path}"
+
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+
+    # 0. Forbidden trigger: pull_request_target must never be present
+    # (PyYAML 1.1 parses unquoted `on:` key as boolean True)
+    triggers = data.get("on") if "on" in data else data.get(True)
+    assert triggers is not None
+    if isinstance(triggers, dict):
+        assert "pull_request_target" not in triggers, (
+            f"{workflow_filename} must never use pull_request_target."
+        )
+    elif isinstance(triggers, list):
+        assert "pull_request_target" not in triggers
+    else:
+        assert str(triggers) != "pull_request_target"
+
+    # 1. Root permissions must be explicitly empty ({})
+    assert data.get("permissions") == {}, (
+        f"{workflow_filename} must declare `permissions: {{}}` at root."
+    )
+
+    jobs = data.get("jobs", {})
+    assert isinstance(jobs, dict) and len(jobs) > 0
+
+    for job_name, job in jobs.items():
+        assert isinstance(job, dict)
+        # Reusable workflow call uses local path
+        if "uses" in job:
+            uses_val = str(job["uses"])
+            if not uses_val.startswith("./.github/workflows/"):
+                assert SHA_PIN_RE.match(uses_val), (
+                    f"{workflow_filename} job '{job_name}' must SHA-pin uses: {uses_val}"
+                )
+
+        steps = job.get("steps", [])
+        if not isinstance(steps, list):
+            continue
+        for idx, step in enumerate(steps):
+            assert isinstance(step, dict)
+            # 2. 100% of third-party `uses:` must be 40-hex SHA pinned
+            if "uses" in step:
+                uses_val = str(step["uses"])
+                if not uses_val.startswith("./"):
+                    assert SHA_PIN_RE.match(uses_val), (
+                        f"{workflow_filename} job '{job_name}' step #{idx} "
+                        f"must SHA-pin uses: {uses_val}"
+                    )
+                if uses_val.startswith("actions/checkout@"):
+                    with_block = step.get("with", {})
+                    assert with_block.get("persist-credentials") is False, (
+                        f"{workflow_filename} job '{job_name}' step #{idx} "
+                        "actions/checkout must set persist-credentials: false"
+                    )
+                if uses_val.startswith("docker/build-push-action@"):
+                    with_block = step.get("with", {})
+                    assert with_block.get("platforms") == "linux/amd64", (
+                        f"{workflow_filename} build-push-action must pin platforms: linux/amd64"
+                    )
+
+            # 3. Zero `${{` interpolation inside `run:` blocks
+            if "run" in step:
+                run_script = str(step["run"])
+                assert "${{" not in run_script, (
+                    f"{workflow_filename} job '{job_name}' step #{idx} "
+                    "contains forbidden `${{` interpolation inside `run:`."
+                )

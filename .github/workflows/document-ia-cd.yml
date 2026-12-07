@@ -3,7 +3,24 @@ name: document-ia Deployment Artifacts CD (Nix + GHCR + Scaleway)
 on:
   release:
     types: [released]
+  push:
+    branches:
+      - sandbox
+      - develop
   workflow_dispatch:
+    inputs:
+      push_to_scaleway:
+        description: "Push verified images to Scaleway Container Registry"
+        type: boolean
+        default: true
+      pr_number:
+        description: "Optional PR number override (auto-detected from branch when empty)"
+        type: string
+        default: ""
+      include_evals:
+        description: "Also build (and push if enabled) document-ia-evals"
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -17,8 +34,41 @@ env:
   SCW_REGISTRY_ENDPOINT: ${{ vars.SCW_REGISTRY_ENDPOINT }}
 
 jobs:
+  plan:
+    name: Plan CD Matrix & Validate Guardrails
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      scw_registry_host: ${{ steps.plan.outputs.scw_registry_host }}
+      environment: ${{ steps.plan.outputs.environment }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'release' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Compute deployment matrix & validate guardrails
+        id: plan
+        env:
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+          INPUT_PUSH_TO_SCALEWAY: ${{ inputs.push_to_scaleway }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_INCLUDE_EVALS: ${{ inputs.include_evals }}
+          SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 scripts/cd_workflow_tools.py plan
+
   build-verify-and-publish:
     name: Build, Verify & Inventory (${{ matrix.artifact }})
+    needs: [plan]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -26,122 +76,17 @@ jobs:
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - artifact: document-ia-api
-            dockerfile: document-ia-api/Dockerfile
-            target: ""
-            role: api
-          - artifact: document-ia-worker
-            dockerfile: document-ia-worker/Dockerfile
-            target: worker
-            role: worker
-          - artifact: document-ia-remove-ppi
-            dockerfile: document-ia-worker/Dockerfile
-            target: remove_ppi
-            role: remove-ppi
-          - artifact: document-ia-replicate-analytics
-            dockerfile: document-ia-worker/Dockerfile
-            target: replicate_analytics
-            role: replicate-analytics
-          - artifact: document-ia-evals
-            dockerfile: document-ia-evals/Dockerfile
-            target: ""
-            role: evals
-          - artifact: document-ia-auto-scaler
-            dockerfile: document-ia-auto-scaler/Dockerfile
-            target: ""
-            role: auto-scaler
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'release' && '0' || '1' }}
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Compute image tags
-        id: meta
-        env:
-          ARTIFACT: ${{ matrix.artifact }}
-          ROLE: ${{ matrix.role }}
-          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-
-          IMAGE_REPO="${REGISTRY}/${REGISTRY_NAMESPACE}/${ARTIFACT}"
-          LOCAL_TAG="${ARTIFACT}:${GITHUB_SHA}"
-          SHOULD_PUSH="false"
-          GHCR_TAGS="${LOCAL_TAG}"
-          RELEASE_TAG=""
-
-          SEMVER_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'
-          SCW_ENDPOINT_RE='^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9._/-]*$'
-
-          if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
-            REF_NAME="${RELEASE_TAG_NAME:-${GITHUB_REF_NAME:-}}"
-            if [[ ! "${REF_NAME}" =~ ${SEMVER_TAG_RE} ]]; then
-              echo "::error::Refusing to publish release tag '${REF_NAME}': tag must match lowercase semver pattern ${SEMVER_TAG_RE}."
-              exit 1
-            fi
-
-            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-            if ! git merge-base --is-ancestor "${GITHUB_SHA}" origin/main; then
-              echo "::error::Refusing to publish release tag '${REF_NAME}' (${GITHUB_SHA}): commit is not an ancestor of origin/main."
-              exit 1
-            fi
-
-            SHOULD_PUSH="true"
-            GHCR_TAGS="${IMAGE_REPO}:${REF_NAME},${IMAGE_REPO}:sha-${GITHUB_SHA:0:12},${IMAGE_REPO}:latest"
-            RELEASE_TAG="${REF_NAME}"
-          else
-            SHOULD_PUSH="false"
-            GHCR_TAGS="${LOCAL_TAG}"
-          fi
-
-          if [[ "${SHOULD_PUSH}" == "true" && "${ROLE}" != "auto-scaler" ]]; then
-            if [[ -z "${SCW_REGISTRY_ENDPOINT:-}" ]]; then
-              echo "::error::SCW_REGISTRY_ENDPOINT repository variable is required when publishing '${ARTIFACT}' (fail-closed)."
-              exit 1
-            fi
-
-            if [[ ! "${SCW_REGISTRY_ENDPOINT}" =~ ${SCW_ENDPOINT_RE} || "${SCW_REGISTRY_ENDPOINT}" == */ || "${SCW_REGISTRY_ENDPOINT}" == *//* ]]; then
-              echo "::error::SCW_REGISTRY_ENDPOINT is malformed: expected '<registry-host>/<namespace>' without scheme or trailing slash."
-              exit 1
-            fi
-
-            SCW_REGISTRY_HOST="${SCW_REGISTRY_ENDPOINT%%/*}"
-            SCW_SHOULD_PUSH="true"
-            SCW_TAGS="${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:${RELEASE_TAG},${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}:sha-${GITHUB_SHA:0:12}"
-          else
-            SCW_SHOULD_PUSH="false"
-            SCW_REGISTRY_HOST=""
-            SCW_TAGS=""
-          fi
-
-          {
-            echo "image_repo=${IMAGE_REPO}"
-            echo "local_tag=${LOCAL_TAG}"
-            echo "should_push=${SHOULD_PUSH}"
-            echo "tags=${GHCR_TAGS}"
-            echo "scw_should_push=${SCW_SHOULD_PUSH}"
-            echo "scw_registry_host=${SCW_REGISTRY_HOST}"
-            echo "scw_tags=${SCW_TAGS}"
-            echo "release_tag=${RELEASE_TAG}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Validate Scaleway registry credentials
-        if: ${{ steps.meta.outputs.scw_should_push == 'true' }}
-        env:
-          SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${SCW_REGISTRY_SECRET_KEY:-}" ]]; then
-            echo "::error::SCW_REGISTRY_SECRET_KEY secret is not configured (fail-closed)."
-            exit 1
-          fi
 
       - name: Build Nix-based container image (${{ matrix.artifact }})
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -151,13 +96,13 @@ jobs:
           target: ${{ matrix.target }}
           platforms: linux/amd64
           load: true
-          tags: ${{ steps.meta.outputs.local_tag }}
+          tags: ${{ matrix.local_tag }}
           cache-from: type=gha,scope=nix-docker-${{ matrix.artifact }}
           cache-to: type=gha,mode=max,scope=nix-docker-${{ matrix.artifact }}
 
       - name: Verify Container Hardening (No build tools & read-only app/models)
         env:
-          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
+          LOCAL_TAG: ${{ matrix.local_tag }}
         run: |
           docker run --rm --entrypoint bash "${LOCAL_TAG}" -euo pipefail -c '
             if command -v nix >/dev/null 2>&1 || command -v uv >/dev/null 2>&1 || command -v git >/dev/null 2>&1; then
@@ -180,7 +125,7 @@ jobs:
       - name: Negative Integrity Test (Tampered model weights must fail closed)
         if: ${{ matrix.role == 'worker' }}
         env:
-          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
+          LOCAL_TAG: ${{ matrix.local_tag }}
         run: |
           docker run --rm --network none --entrypoint bash "${LOCAL_TAG}" -euo pipefail -c '
             cp -R /app/document-ia-worker/.models /tmp/tampered-models
@@ -211,7 +156,7 @@ jobs:
       - name: Smoke Test (${{ matrix.artifact }})
         env:
           ROLE: ${{ matrix.role }}
-          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
+          LOCAL_TAG: ${{ matrix.local_tag }}
           API_KEY: smoke-test-api-key
           POSTGRES_DB: document_ia_smoke
           POSTGRES_HOST: localhost
@@ -353,7 +298,7 @@ jobs:
           esac
 
       - name: Log in to GitHub Container Registry (GHCR)
-        if: ${{ steps.meta.outputs.should_push == 'true' }}
+        if: ${{ matrix.ghcr_should_push == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -361,12 +306,12 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push verified image to GHCR (${{ matrix.artifact }})
-        if: ${{ steps.meta.outputs.should_push == 'true' }}
+        if: ${{ matrix.ghcr_should_push == 'true' }}
         id: push_image
         env:
-          TAGS_CSV: ${{ steps.meta.outputs.tags }}
-          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
-          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          TAGS_CSV: ${{ matrix.ghcr_tags }}
+          LOCAL_TAG: ${{ matrix.local_tag }}
+          IMAGE_REPO: ${{ matrix.image_repo }}
         run: |
           set -euo pipefail
           IFS=',' read -ra TAGS <<< "${TAGS_CSV}"
@@ -384,19 +329,19 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Log in to Scaleway Container Registry
-        if: ${{ steps.meta.outputs.scw_should_push == 'true' }}
+        if: ${{ matrix.scw_should_push == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          registry: ${{ steps.meta.outputs.scw_registry_host }}
+          registry: ${{ needs.plan.outputs.scw_registry_host }}
           username: nologin
           password: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
 
       - name: Push verified image to Scaleway Container Registry (${{ matrix.artifact }})
-        if: ${{ steps.meta.outputs.scw_should_push == 'true' }}
+        if: ${{ matrix.scw_should_push == 'true' }}
         id: push_scw_image
         env:
-          SCW_TAGS_CSV: ${{ steps.meta.outputs.scw_tags }}
-          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
+          SCW_TAGS_CSV: ${{ matrix.scw_tags }}
+          LOCAL_TAG: ${{ matrix.local_tag }}
           ARTIFACT: ${{ matrix.artifact }}
         run: |
           set -euo pipefail
@@ -418,11 +363,12 @@ jobs:
         env:
           ARTIFACT: ${{ matrix.artifact }}
           ROLE: ${{ matrix.role }}
-          LOCAL_TAG: ${{ steps.meta.outputs.local_tag }}
-          SHOULD_PUSH: ${{ steps.meta.outputs.should_push }}
+          ENVIRONMENT: ${{ needs.plan.outputs.environment }}
+          LOCAL_TAG: ${{ matrix.local_tag }}
+          SHOULD_PUSH: ${{ matrix.ghcr_should_push }}
           PUBLISHED_TAGS: ${{ steps.push_image.outputs.published_tags }}
           REPO_DIGEST: ${{ steps.push_image.outputs.repo_digest }}
-          SCW_SHOULD_PUSH: ${{ steps.meta.outputs.scw_should_push }}
+          SCW_SHOULD_PUSH: ${{ matrix.scw_should_push }}
           SCW_PUBLISHED_TAGS: ${{ steps.push_scw_image.outputs.scw_published_tags }}
           SCW_REPO_DIGEST: ${{ steps.push_scw_image.outputs.scw_repo_digest }}
         run: |
@@ -468,6 +414,7 @@ jobs:
           inventory = {
               "artifact": os.environ["ARTIFACT"],
               "role": os.environ["ROLE"],
+              "environment": os.environ.get("ENVIRONMENT", ""),
               "git_sha": os.environ["GITHUB_SHA"],
               "image_id": os.environ["IMAGE_ID"],
               "published_tags": published_tags,
@@ -484,7 +431,7 @@ jobs:
           PY
 
           {
-            echo "### 📦 Deployment Artifact: \`${ARTIFACT}\`"
+            echo "### 📦 Deployment Artifact: \`${ARTIFACT}\` (\`${ENVIRONMENT}\`)"
             echo "- **Image ID (SHA-256)**: \`${IMAGE_ID}\`"
             echo "- **Nix Store Runtime**: \`${NIX_CLOSURES}\`"
             echo "- **Python Version**: \`${PYTHON_VERSION}\`"
@@ -514,13 +461,20 @@ jobs:
 
   update-release-notes:
     name: Update GitHub Release with Image Digests
-    needs: [build-verify-and-publish]
-    if: ${{ github.event_name == 'release' }}
+    needs: [plan, build-verify-and-publish]
+    if: ${{ success() && github.event_name == 'release' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - name: Sparse checkout CD tools script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/cd_workflow_tools.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Download component inventory artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -532,206 +486,23 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
           GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-          from datetime import datetime, timezone
-          from pathlib import Path
+          python3 scripts/cd_workflow_tools.py update-release-notes
 
-          EXPECTED_COMPONENTS = (
-              "document-ia-api",
-              "document-ia-worker",
-              "document-ia-remove-ppi",
-              "document-ia-replicate-analytics",
-              "document-ia-evals",
-              "document-ia-auto-scaler",
-          )
-          START_MARKER = "<!-- document-ia-cd-images:start -->"
-          END_MARKER = "<!-- document-ia-cd-images:end -->"
-          SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$")
-
-          release_tag = os.environ.get("RELEASE_TAG", "").strip()
-          git_sha = os.environ.get("GITHUB_SHA", "").strip()
-
-          if not release_tag or not SEMVER_TAG_RE.match(release_tag):
-              print(
-                  f"::error::Invalid or missing RELEASE_TAG '{release_tag}'.",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-
-          inventory_dir = Path("dist/inventory")
-          inventories: dict[str, dict[str, object]] = {}
-          for path in sorted(inventory_dir.glob("*-inventory.json")):
-              data = json.loads(path.read_text(encoding="utf-8"))
-              if not isinstance(data, dict):
-                  print(
-                      f"::error::Invalid inventory payload in '{path.name}': expected JSON object.",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              if git_sha and data.get("git_sha") != git_sha:
-                  print(
-                      f"::error::Inventory '{path.name}' git_sha mismatch: expected '{git_sha}', got '{data.get('git_sha')}'.",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              artifact = data.get("artifact")
-              if isinstance(artifact, str):
-                  inventories[artifact] = data
-
-          missing = [name for name in EXPECTED_COMPONENTS if name not in inventories]
-          if missing:
-              print(
-                  f"::error::Missing required component inventories: {', '.join(missing)}",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-
-          ordered_components = [inventories[name] for name in EXPECTED_COMPONENTS]
-
-          consolidated = {
-              "release_tag": release_tag,
-              "git_sha": git_sha,
-              "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "components": ordered_components,
-          }
-          consolidated_path = Path("dist/release-images-inventory.json")
-          consolidated_path.parent.mkdir(parents=True, exist_ok=True)
-          consolidated_path.write_text(
-              json.dumps(consolidated, indent=2, sort_keys=True) + "\n",
-              encoding="utf-8",
-          )
-
-
-          def _md_code(value: str) -> str:
-              sanitized = (
-                  value.replace("\r", " ")
-                  .replace("\n", " ")
-                  .replace("`", "'")
-                  .replace("|", "\\|")
-              )
-              return f"`{sanitized}`"
-
-
-          def _extract_short_tags(tags: object) -> str:
-              if not isinstance(tags, list) or not tags:
-                  return "*None*"
-              short = [str(tag).rsplit(":", 1)[-1] for tag in tags]
-              return ", ".join(_md_code(t) for t in short)
-
-
-          lines: list[str] = [
-              START_MARKER,
-              f"## Container Images & Verifiable Digests (`{release_tag}`)",
-              "",
-              "| Component | Role | Tags | Scaleway Digest (Kapsule) | GHCR Digest |",
-              "| :--- | :--- | :--- | :--- | :--- |",
-          ]
-
-          for item in ordered_components:
-              artifact = str(item["artifact"])
-              role = str(item["role"])
-              scw_tags = item.get("scw_published_tags")
-              ghcr_tags = item.get("published_tags")
-              display_tags = _extract_short_tags(scw_tags if scw_tags else ghcr_tags)
-
-              scw_digest_raw = item.get("scw_repo_digest")
-              if role == "auto-scaler":
-                  scw_cell = "*N/A (replaced by KEDA)*"
-              elif isinstance(scw_digest_raw, str) and scw_digest_raw.strip():
-                  scw_cell = _md_code(scw_digest_raw.strip())
-              else:
-                  scw_cell = "*Unavailable*"
-
-              ghcr_digest_raw = item.get("repo_digest")
-              if isinstance(ghcr_digest_raw, str) and ghcr_digest_raw.strip():
-                  ghcr_cell = _md_code(ghcr_digest_raw.strip())
-              else:
-                  ghcr_cell = "*Unavailable*"
-
-              lines.append(
-                  f"| {_md_code(artifact)} | {_md_code(role)} | {display_tags} | {scw_cell} | {ghcr_cell} |"
-              )
-
-          lines.extend(
-              [
-                  "",
-                  "> **Note**: GHCR also publishes the `:latest` tag for all 6 components. Scaleway Container Registry intentionally excludes `:latest` and `document-ia-auto-scaler` (replaced by KEDA on Scaleway Kapsule).",
-                  "",
-                  "<details>",
-                  "<summary>Build & Supply Chain Manifest (`flake.lock` / `uv.lock` / Image IDs)</summary>",
-                  "",
-                  "| Component | Image ID | `flake.lock` SHA-256 | `uv.lock` SHA-256 | Nix Runtime Store Path |",
-                  "| :--- | :--- | :--- | :--- | :--- |",
-              ]
-          )
-
-          for item in ordered_components:
-              artifact = str(item["artifact"])
-              image_id = str(item.get("image_id", ""))
-              flake_sha = str(item.get("flake_lock_sha256", ""))
-              uv_sha = str(item.get("uv_lock_sha256", ""))
-              nix_path = str(item.get("nix_runtime_store_path", ""))
-              lines.append(
-                  f"| {_md_code(artifact)} | {_md_code(image_id)} | {_md_code(flake_sha)} | {_md_code(uv_sha)} | {_md_code(nix_path)} |"
-              )
-
-          lines.extend(["", "</details>", END_MARKER])
-          section_block = "\n".join(lines)
-
-          view_proc = subprocess.run(
-              ["gh", "release", "view", release_tag, "--json", "body"],
-              check=True,
-              capture_output=True,
-              text=True,
-          )
-          body_payload = json.loads(view_proc.stdout or "{}")
-          current_body = (body_payload.get("body") if isinstance(body_payload, dict) else None) or ""
-
-          start_idx = current_body.find(START_MARKER)
-          end_idx = current_body.find(END_MARKER)
-          if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
-              updated_body = (
-                  current_body[:start_idx]
-                  + section_block
-                  + current_body[end_idx + len(END_MARKER) :]
-              )
-              if not updated_body.endswith("\n"):
-                  updated_body += "\n"
-          elif current_body.strip():
-              updated_body = current_body.rstrip() + "\n\n" + section_block + "\n"
-          else:
-              updated_body = section_block + "\n"
-
-          body_path = Path("dist/release-body.md")
-          body_path.write_text(updated_body, encoding="utf-8")
-
-          subprocess.run(
-              ["gh", "release", "edit", release_tag, "--notes-file", str(body_path)],
-              check=True,
-          )
-          subprocess.run(
-              [
-                  "gh",
-                  "release",
-                  "upload",
-                  release_tag,
-                  str(consolidated_path),
-                  "--clobber",
-              ],
-              check=True,
-          )
-
-          step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
-          if step_summary:
-              with open(step_summary, "a", encoding="utf-8") as summary_file:
-                  summary_file.write(section_block + "\n")
-          PY
+  prune-staging:
+    name: Prune old staging tags (Scaleway Registry)
+    needs: [build-verify-and-publish]
+    if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/develop' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_scw-registry-prune.yml
+    with:
+      mode: staging
+      keep_staging: 2
+      dry_run: false
+      scw_registry_endpoint: ${{ vars.SCW_REGISTRY_ENDPOINT }}
+    secrets:
+      SCW_REGISTRY_SECRET_KEY: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}

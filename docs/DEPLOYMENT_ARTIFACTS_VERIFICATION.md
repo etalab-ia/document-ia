@@ -142,58 +142,88 @@ docker build --platform linux/amd64 -f document-ia-evals/Dockerfile -t document-
 docker build --platform linux/amd64 -f document-ia-auto-scaler/Dockerfile -t document-ia-auto-scaler:local .
 ```
 
-### Continuous Delivery Workflow (`.github/workflows/document-ia-cd.yml`)
+### Multi-Environment Continuous Delivery & Scaleway Registry Retention
+
+CD orchestration and Scaleway Container Registry retention are modularized across shared stdlib Python scripts and a reusable GitHub Actions workflow to eliminate YAML duplication and keep all planning, release-note, and retention logic covered by `ruff`, `pyright`, and `pytest`:
+
+- [`.github/workflows/document-ia-cd.yml`](../.github/workflows/document-ia-cd.yml): Multi-environment CD pipeline (`release`, `push` on `sandbox`/`develop`, and `workflow_dispatch`).
+- [`.github/workflows/_scw-registry-prune.yml`](../.github/workflows/_scw-registry-prune.yml): Reusable `workflow_call` workflow encapsulating Scaleway registry pruning (`contents: read`, sparse checkout, fail-closed checks, and Step Summary).
+- [`.github/workflows/registry-cleanup.yml`](../.github/workflows/registry-cleanup.yml): Automated cleanup on closed internal PRs (`pull_request: types: [closed]`), weekly TTL safety net (`schedule: "0 4 * * 0"`), and manual `workflow_dispatch` (default `dry_run: true`).
+- [`scripts/cd_workflow_tools.py`](../scripts/cd_workflow_tools.py): Zero-dependency Python stdlib CLI powering the `plan` dynamic-matrix job and `update-release-notes`.
+- [`scripts/prune_scw_registry.py`](../scripts/prune_scw_registry.py): Zero-dependency Python stdlib client for Scaleway Container Registry API v1 with double fail-closed allowlists.
 
 ```mermaid
 flowchart TD
-    TRIG["Trigger: release (types: released) OR workflow_dispatch"] --> J1
+    TRIG["Triggers: release (released) / push (sandbox, develop) / workflow_dispatch"] --> PLAN
 
-    subgraph J1["Job 1: build-verify-and-publish (matrix x6)<br/>permissions: contents: read, packages: write"]
-        META["Compute image tags & fail-closed guardrails<br/>- Semver v* tag & origin/main ancestry<br/>- SCW_REGISTRY_ENDPOINT non-empty & format check<br/>- Exclude auto-scaler from Scaleway<br/>- Fail-fast SCW_REGISTRY_SECRET_KEY check"] --> BUILD["Build Nix image (platforms: linux/amd64, load: true)"]
-        BUILD --> VERIFY["Hardening + Negative Integrity + Offline Smoke Tests"]
-        VERIFY --> GHCR["Push to GHCR (6 images: vX.Y.Z, sha-12, latest)"]
-        GHCR --> SCW["Login + Push to Scaleway<br/>(5 K8s images: vX.Y.Z, sha-12 — NO :latest)"]
-        SCW --> INV["Generate JSON inventory + Step Summary + Upload artifact"]
+    subgraph PLAN["Job 1: plan (~10s)<br/>permissions: contents: read, pull-requests: read"]
+        P1["scripts/cd_workflow_tools.py plan<br/>- Semver v* & origin/main ancestry (release)<br/>- PR auto-detection or pr_number check (dispatch)<br/>- Fail-fast SCW_REGISTRY_ENDPOINT & SCW_REGISTRY_SECRET_KEY check<br/>- Dynamic matrix (4, 5, or 6 images)"]
     end
 
-    J1 -->|"needs: build-verify-and-publish<br/>if: event == release"| J2
+    PLAN -->|"strategy.matrix: fromJson(needs.plan.outputs.matrix)"| BUILD
 
-    subgraph J2["Job 2: update-release-notes<br/>permissions: contents: write"]
-        DL["Download all 6 inventory-* artifacts"] --> MERGE["Validate 6 components + Render idempotent Markdown table"]
-        MERGE --> REL["gh release edit (update between HTML markers)<br/>+ gh release upload release-images-inventory.json --clobber"]
+    subgraph BUILD["Job 2: build-verify-and-publish (4 to 6 runners)<br/>permissions: contents: read, packages: write"]
+        B1["Build Nix image (platforms: linux/amd64, load: true)"] --> B2["Hardening + Negative Integrity + Offline Smoke Tests"]
+        B2 --> B3["Push GHCR (if ghcr_should_push == true)"]
+        B3 --> B4["Push Scaleway (if scw_should_push == true — NEVER :latest)"]
+        B4 --> B5["Generate JSON inventory + Step Summary + Upload artifact"]
     end
+
+    BUILD -->|"if: success() && release"| REL["Job 3a: update-release-notes<br/>permissions: contents: write<br/>(scripts/cd_workflow_tools.py update-release-notes)"]
+    BUILD -->|"if: success() && push develop"| PRUNE["Job 3b: prune-staging<br/>uses: ./.github/workflows/_scw-registry-prune.yml<br/>(mode: staging, keep_staging: 2)"]
+
+    CL["registry-cleanup.yml<br/>(PR closed / weekly cron / manual)"] -->|"uses: ./.github/workflows/_scw-registry-prune.yml"| RW["_scw-registry-prune.yml<br/>-> scripts/prune_scw_registry.py"]
 ```
 
-#### Repository Configuration Required for Scaleway Publishing
+#### Environment Tagging & Image Scope Matrix
+
+Let `short_sha` be the first 7 hex characters of `GITHUB_SHA` and `sha12` the first 12:
+
+| Trigger Event | Built Images (Dynamic Matrix) | GHCR Push | Scaleway Push | Scaleway Tags | Post-Job |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `release` (`released`) | **6** (`api`, `worker`, `remove-ppi`, `replicate-analytics`, `evals`, `auto-scaler`) | **6** (`<tag>`, `sha-<12>`, `latest`) | **5** (`!= auto-scaler`) | `<release_tag>`, `sha-<12>` *(never `:latest`)* | `update-release-notes` |
+| `push` on `sandbox` | **4** (`api`, `worker`, `remove-ppi`, `replicate-analytics`) | No | **4** | `sandbox-<short_sha>` | None *(protected)* |
+| `push` on `develop` | **4** (`api`, `worker`, `remove-ppi`, `replicate-analytics`) | No | **4** | `staging-<short_sha>` | `prune-staging` (`keep=2`) |
+| `workflow_dispatch` (`push_to_scaleway=true`) | **4** *(or **5** with `include_evals=true`)* | No | **4** *(or **5**)* | `pr-<num>-<short_sha>` *(auto-detected or explicit `pr_number`, fallback `pr-<short_sha>`)* | None *(cleaned on PR close / 7d TTL)* |
+| `workflow_dispatch` (`push_to_scaleway=false`) | **4** *(or **5** with `include_evals=true`)* | No | No | *(dry-run verification only)* | None |
+
+> Using `workflow_dispatch` instead of `pull_request_target` for manual PR image builds guarantees that external fork pull requests can never access `SCW_REGISTRY_SECRET_KEY`.
+
+#### Repository Configuration Required for Scaleway Publishing & Retention
 
 | GitHub Setting | Name | Example / Format | Security / Fail-Closed Behavior |
 | :--- | :--- | :--- | :--- |
-| Repository Variable | `SCW_REGISTRY_ENDPOINT` | `rg.fr-par.scw.cloud/registry-documentia-shared` | Must match `<host>/<namespace>` without `http(s)://` or trailing `/`. Empty or malformed values abort the job (`exit 1`) before any push to prevent a silent release gap on Scaleway. |
-| Repository Secret | `SCW_REGISTRY_SECRET_KEY` | Scaleway IAM API secret key (`username: nologin`) | Checked as non-empty prior to login (never echoed or logged). Docker credentials are automatically logged out by `docker/login-action` post-step. |
+| Repository Variable | `SCW_REGISTRY_ENDPOINT` | `rg.fr-par.scw.cloud/registry-documentia-shared` | Must match `<host>/<namespace>` without `http(s)://`, `//`, or trailing `/`. Empty or malformed values abort the `plan` or `prune` job (`exit 1`) before any Docker build or push. |
+| Repository Secret | `SCW_REGISTRY_SECRET_KEY` | Scaleway IAM API secret key (`ContainerRegistryFullAccess` on `fr-par`, `username: nologin`) | Checked as non-empty in `plan` (fail-fast before builds/GHCR push) and in `_scw-registry-prune.yml`. Passed only via environment variables, never CLI args, and never echoed or logged (redacted from HTTP errors). Docker credentials are automatically logged out by `docker/login-action`. |
 
 #### Execution Stages & Least-Privilege Controls
 
-The workflow enforces `permissions: {}` at workflow root and splits execution across two least-privilege jobs. It is triggered on manual dispatch (`workflow_dispatch`, verification-only mode — never pushes to GHCR or Scaleway) and on stable GitHub Release publication (`release: types: [released]`).
+All workflows enforce `permissions: {}` at root, zero `${{ ... }}` interpolation inside `run:` blocks, and 40-character commit SHA pinning on every third-party action:
 
-1. **Tag & Ancestry Enforcement (`id: meta`)**:
-   - All GitHub context expressions are passed through `env:` (zero `${{ ... }}` interpolation in shell `run:` bodies) to prevent GitHub Actions script injection.
-   - Enforces lowercase semver tag format (`^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`) and `origin/main` commit ancestry via `git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main` and `git merge-base --is-ancestor "${GITHUB_SHA}" origin/main`, failing closed otherwise.
-   - Computes GHCR tags (`<tag>`, `sha-<12>`, `latest`) for all 6 components and strictly **immutable** Scaleway tags (`<tag>`, `sha-<12>`, **never `:latest`**, which is rejected at plan-time by `document-ia-infra/stacks/apps`) for the 5 Kubernetes components (`matrix.role != 'auto-scaler'`).
-2. **Build & Verification (`build-verify-and-publish`)**:
-   - Builds all 6 multi-stage Nix-backed container images locally for `linux/amd64`.
-   - Verifies container hardening across all 6 images (`nix`, `uv`, and `git` are absent; `/app` and `.models/` are read-only for UID `10001`).
-   - Runs a **negative integrity test** (`--network none`) on `document-ia-worker` proving that flipping 1 byte in `yolov8m-world.pt` or `clip/ViT-B-32.pt` causes `model_artifacts --verify`, `get_yoloworld_model()`, and `detect_boxes()` to fail closed before `torch.load` / `clip.load`.
-   - Runs **offline smoke tests** (`--network none`) on all 6 images (including `_prewarm_models_and_trust_store()` and `detect_boxes()` in the worker image, and an actual PDF-preview write/read-back as UID `10001` in the evals image while verifying that application source remains read-only).
-3. **Dual-Registry Publishing (`GHCR` + `Scaleway`)**:
-   - When `should_push == 'true'`, logs in to GHCR (`docker/login-action` pinned by 40-char SHA) and pushes the verified local images to `ghcr.io/etalab-ia/*`, extracting the exact GHCR digest via fixed-string filtering (`grep -F "${IMAGE_REPO}@"`).
-   - When `scw_should_push == 'true'` (`SCW_REGISTRY_SECRET_KEY` having already been verified fail-fast before the Nix build and GHCR push to prevent split-brain), logs in to `${SCW_REGISTRY_HOST}` (`username: nologin`, same SHA-pinned `docker/login-action`), pushes the 5 Kubernetes images to `${SCW_REGISTRY_ENDPOINT}/*`, and extracts the Scaleway digest via `docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' ... | grep -F "${SCW_REGISTRY_ENDPOINT}/${ARTIFACT}@"` (avoiding index `0`, which points to GHCR after dual-push).
-4. **Component Inventory & Step Summary**:
-   - Generates `dist/inventory/<artifact>-inventory.json` and uploads `inventory-<artifact>` recording `image_id`, `published_tags`, `repo_digest`, `scw_published_tags`, `scw_repo_digest`, `nix_runtime_store_path`, `flake_lock_sha256`, `uv_lock_sha256`, and all 4 verified model hashes.
-   - Publishes both GHCR and Scaleway tags/digests to `$GITHUB_STEP_SUMMARY` (explicitly noting KEDA exclusion for `document-ia-auto-scaler`).
-5. **Automated Release Enrichment (`update-release-notes`)**:
-   - Runs only when `github.event_name == 'release'` and all 6 matrix jobs succeed; it is the **only** job granted `permissions: { contents: write }` and requires no repository checkout.
-   - Downloads all `inventory-*` artifacts via SHA-pinned `actions/download-artifact`, fails closed if any of the 6 components is missing, builds a consolidated `release-images-inventory.json`, and idempotently updates the GitHub Release body between `<!-- document-ia-cd-images:start -->` and `<!-- document-ia-cd-images:end -->` with the published tags, immutable Scaleway & GHCR `@sha256:` digests, and build manifest.
-   - Attaches `release-images-inventory.json` as a release asset (`gh release upload --clobber`) to support automated digest pinning in `document-ia-infra/stacks/apps/Pulumi.prod.yaml`.
+1. **Dynamic Matrix Planning & Fail-Fast Guardrails (`plan` -> `scripts/cd_workflow_tools.py plan`)**:
+   - Runs once per workflow execution (`permissions: { contents: read, pull-requests: read }`) to avoid spawning unnecessary runners for `evals` and `auto-scaler` outside production releases.
+   - On `release`, enforces lowercase semver (`^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`) and `origin/main` ancestry via `git merge-base --is-ancestor`, failing closed otherwise.
+   - On `workflow_dispatch`, validates an explicit `pr_number` (`^[1-9][0-9]*$`) or auto-detects a unique open PR on the current branch via the GitHub REST API (falling back to `pr-<short_sha>`).
+   - Validates `SCW_REGISTRY_ENDPOINT` and `SCW_REGISTRY_SECRET_KEY` fail-fast whenever at least one matrix image targets Scaleway.
+2. **Build, Hardening, Verification & Dual-Registry Push (`build-verify-and-publish`)**:
+   - Environment-agnostic matrix job (`permissions: { contents: read, packages: write }`) executing `platforms: linux/amd64` Nix builds, container hardening checks, worker negative model-integrity tests, and offline smoke tests (`--network none`).
+   - Pushes to GHCR only when `matrix.ghcr_should_push == 'true'` and to Scaleway only when `matrix.scw_should_push == 'true'`, extracting exact registry digests with fixed-string `.RepoDigests` filtering (`grep -F`).
+   - Emits per-component JSON inventories (`dist/inventory/<artifact>-inventory.json`), uploads `inventory-<artifact>`, and writes GHCR/Scaleway digests to `$GITHUB_STEP_SUMMARY`.
+3. **Automated Release Enrichment (`update-release-notes` -> `scripts/cd_workflow_tools.py update-release-notes`)**:
+   - Runs only on `success() && github.event_name == 'release'`; it is the **only** job granted `permissions: { contents: write }` (using sparse-checkout on `scripts/cd_workflow_tools.py` with `persist-credentials: false`).
+   - Downloads all 6 `inventory-*` artifacts, verifies component completeness and `git_sha` consistency, generates `dist/release-images-inventory.json`, idempotently updates the GitHub Release body between `<!-- document-ia-cd-images:start -->` and `<!-- document-ia-cd-images:end -->`, and uploads `release-images-inventory.json` (`--clobber`).
+4. **Scaleway Container Registry Retention (`scripts/prune_scw_registry.py` & `_scw-registry-prune.yml`)**:
+   - **Strict image allowlist**: Only touches the 5 Document IA images (`document-ia-api`, `document-ia-worker`, `document-ia-remove-ppi`, `document-ia-replicate-analytics`, `document-ia-evals`) within the exact matching namespace (`registry-documentia-shared`); `metabase` and any other registry image are never queried for deletion.
+   - **Strict deletable-tag allowlist (double fail-closed guard)**: Only `staging-*` and `pr-*` tags can ever be deleted; `v*`, `sandbox-*`, `sha-*`, `latest`, and unknown tags are unconditionally protected both during candidate selection and by a final pre-`DELETE` assertion. Tags with `status == "deleting"` or missing/invalid `created_at` timestamps are safely skipped.
+   - **Three retention triggers**:
+     - Post-push on `develop` (`prune-staging`, only on `success()`): `--mode staging --keep-staging 2` (retains current + `N-1` for rollback).
+     - Closed internal PR (`registry-cleanup.yml` -> `cleanup-pr`, excluding forks via `head.repo.full_name == github.repository`): `--mode pr-closed --pr-number <N>` (strict prefix `pr-<N>-`, never matching `pr-<N>0-*`).
+     - Weekly cron (`0 4 * * 0` UTC) & manual dispatch (`registry-cleanup.yml` -> `cleanup-scheduled`, default `dry_run: true`): `--mode ttl --pr-max-age-days 7 --keep-staging 2`.
+
+```bash
+# Local dry-run inspection of Scaleway registry retention (requires SCW_REGISTRY_SECRET_KEY in env)
+python3 scripts/prune_scw_registry.py   --endpoint rg.fr-par.scw.cloud/registry-documentia-shared   --mode ttl --pr-max-age-days 7 --keep-staging 2 --dry-run
+```
 
 ---
 
