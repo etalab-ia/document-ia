@@ -221,7 +221,7 @@ jobs:
         run: |
           cd document-ia-api
           uv sync --locked
-          uv run alembic upgrade head
+          uv run alembic -c ../document-ia-infra/alembic.ini upgrade head
 
       - name: Init S3 bucket
         if: ${{ matrix.needs_docker_stack == true }}

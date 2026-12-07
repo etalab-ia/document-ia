@@ -20,7 +20,6 @@ from document_ia_api.api.middleware.rate_limiting_middleware import RateLimitMid
 from document_ia_api.api.middleware.request_id_middleware import RequestIDMiddleware
 from document_ia_api.api.routes import router
 from document_ia_api.core.logging_setup import setup_logging
-from document_ia_api.infra.database.migration_service import migration_service
 from document_ia_api.infra.database_service import database_service
 from document_ia_api.infra.redis_service import redis_service
 from document_ia_api.infra.s3_service import s3_service
@@ -28,6 +27,7 @@ from document_ia_api.infra.webhook_notification_service import (
     webhook_notification_service,
 )
 from document_ia_infra.data.database import database_manager
+from document_ia_infra.data.migration_service import migration_service
 from document_ia_infra.redis.consumer import (
     AsyncIoConsumer,
     build_instance_consumer_name,
@@ -52,9 +52,8 @@ async def lifespan(app: FastAPI):
     async with database_manager.local_session() as session:
         await database_service.check_database_connectivity(session)
 
-    # Run database migrations
+    # Run database migrations (main database only; analytics is migrated by replicate_analytics)
     await migration_service.auto_migrate()
-    await migration_service.auto_migrate_analytics()
 
     webhook_consumer = AsyncIoConsumer[WebHookMessage](
         consumer_name=build_instance_consumer_name("api-webhook-consumer"),
