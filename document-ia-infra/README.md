@@ -261,9 +261,17 @@ Redis loss, provide an independently durable, access-controlled export with a
 restore test before enabling expiration; simply raising a TTL is insufficient.
 Object-storage retention remains outside this Redis policy.
 
+## Database Migrations (Alembic)
+
+`document-ia-infra` hosts the shared Alembic configuration (`alembic.ini`, `alembic/`) and `MigrationService` (`document_ia_infra.data.migration_service`), bundled into the wheel for non-editable deployments (`UV_NO_EDITABLE=1`):
+
+- [Alembic Migrations README](./alembic/README.md) — CLI usage, workflow, environment variables, and troubleshooting.
+- [Analytics Migration and Replication](../docs/ANALYTICS_MIGRATION_AND_REPLICATION.md) — ownership of main vs. analytics migrations, PostgreSQL 16 least-privilege behavior, and rollout checklist.
+
 ## Documentation
 
 - [Redis Stream Consumer (`BaseConsumer`, `ThreadConsumer`, `AsyncIoConsumer`)](./docs/REDIS_CONSUMER.md) — architecture, execution modes, PEL recovery (`XAUTOCLAIM`), in-flight heartbeat (`XCLAIM JUSTID`), retries, idempotent DLQ, and lifecycle management.
+- [Alembic Migrations](./alembic/README.md) — shared database migration configuration and commands.
 
 ## Environment Variables
 
