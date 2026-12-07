@@ -171,6 +171,7 @@ Start here depending on what you need:
 | Document schema package and supported document types | [document-ia-schemas/README.md](./document-ia-schemas/README.md) |
 | Evaluation app | [document-ia-evals/README.md](./document-ia-evals/README.md) |
 | Evaluation metrics | [document-ia-evals/METRICS.md](./document-ia-evals/METRICS.md) |
+| Multi-environment CD (GHCR + Scaleway), Nix container verification & registry retention | [docs/DEPLOYMENT_ARTIFACTS_VERIFICATION.md](./docs/DEPLOYMENT_ARTIFACTS_VERIFICATION.md) |
 
 ## Local Infrastructure
 
