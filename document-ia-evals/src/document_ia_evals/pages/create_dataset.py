@@ -239,7 +239,7 @@ def handle_dataset_creation(
 
 
 def main() -> None:
-    enforce_page_auth(required_role="admin")
+    enforce_page_auth(required_role="admin", requires_evals=True)
     """Main page entry point."""
     title = "Création d'un jeu de données terrain (Deprecated)"
     st.set_page_config(page_title=title, page_icon="📝")
