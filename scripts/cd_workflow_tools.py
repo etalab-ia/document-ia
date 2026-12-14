@@ -11,7 +11,7 @@ Subcommands:
   `dist/release-images-inventory.json`, renders an idempotent Markdown digest
   table between HTML markers, updates the GitHub Release body, uploads the
   consolidated JSON asset, and appends the summary to `$GITHUB_STEP_SUMMARY`.
-- `comment-pr-preview`: Loads the 4 core component inventories for a
+- `comment-pr-preview`: Loads the 5 Scaleway component inventories for a
   `build-preview` pull request build, renders a Markdown table of full Scaleway
   tags and immutable digests, and idempotently posts or updates a PR comment.
 
@@ -87,7 +87,6 @@ class ComponentSpec:
     dockerfile: str
     target: str
     role: str
-    is_core: bool
     scw_supported: bool
 
 
@@ -97,7 +96,6 @@ COMPONENT_CATALOG: tuple[ComponentSpec, ...] = (
         dockerfile="document-ia-api/Dockerfile",
         target="",
         role="api",
-        is_core=True,
         scw_supported=True,
     ),
     ComponentSpec(
@@ -105,7 +103,6 @@ COMPONENT_CATALOG: tuple[ComponentSpec, ...] = (
         dockerfile="document-ia-worker/Dockerfile",
         target="worker",
         role="worker",
-        is_core=True,
         scw_supported=True,
     ),
     ComponentSpec(
@@ -113,7 +110,6 @@ COMPONENT_CATALOG: tuple[ComponentSpec, ...] = (
         dockerfile="document-ia-worker/Dockerfile",
         target="remove_ppi",
         role="remove-ppi",
-        is_core=True,
         scw_supported=True,
     ),
     ComponentSpec(
@@ -121,7 +117,6 @@ COMPONENT_CATALOG: tuple[ComponentSpec, ...] = (
         dockerfile="document-ia-worker/Dockerfile",
         target="replicate_analytics",
         role="replicate-analytics",
-        is_core=True,
         scw_supported=True,
     ),
     ComponentSpec(
@@ -129,7 +124,6 @@ COMPONENT_CATALOG: tuple[ComponentSpec, ...] = (
         dockerfile="document-ia-evals/Dockerfile",
         target="",
         role="evals",
-        is_core=False,
         scw_supported=True,
     ),
     ComponentSpec(
@@ -137,7 +131,6 @@ COMPONENT_CATALOG: tuple[ComponentSpec, ...] = (
         dockerfile="document-ia-auto-scaler/Dockerfile",
         target="",
         role="auto-scaler",
-        is_core=False,
         scw_supported=False,
     ),
 )
@@ -145,8 +138,8 @@ COMPONENT_CATALOG: tuple[ComponentSpec, ...] = (
 EXPECTED_RELEASE_COMPONENTS: tuple[str, ...] = tuple(
     spec.artifact for spec in COMPONENT_CATALOG
 )
-EXPECTED_CORE_COMPONENTS: tuple[str, ...] = tuple(
-    spec.artifact for spec in COMPONENT_CATALOG if spec.is_core
+EXPECTED_SCW_COMPONENTS: tuple[str, ...] = tuple(
+    spec.artifact for spec in COMPONENT_CATALOG if spec.scw_supported
 )
 
 
@@ -516,14 +509,14 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
         environment = "production"
 
     elif event_name == "push" and git_ref == "refs/heads/sandbox":
-        selected_specs = [spec for spec in COMPONENT_CATALOG if spec.is_core]
+        selected_specs = [spec for spec in COMPONENT_CATALOG if spec.scw_supported]
         ghcr_push_enabled = False
         scw_push_enabled = True
         scw_tag_suffixes = [f"sandbox-{short_sha}"]
         environment = "sandbox"
 
     elif event_name == "push" and git_ref == "refs/heads/develop":
-        selected_specs = [spec for spec in COMPONENT_CATALOG if spec.is_core]
+        selected_specs = [spec for spec in COMPONENT_CATALOG if spec.scw_supported]
         ghcr_push_enabled = False
         scw_push_enabled = True
         scw_tag_suffixes = [f"staging-{short_sha}"]
@@ -563,7 +556,7 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
         else:
             tag_short_sha = short_sha
 
-        selected_specs = [spec for spec in COMPONENT_CATALOG if spec.is_core]
+        selected_specs = [spec for spec in COMPONENT_CATALOG if spec.scw_supported]
         ghcr_push_enabled = False
         scw_push_enabled = True
         scw_tag_suffixes = [f"pr-{raw_pr_number}-{tag_short_sha}"]
@@ -574,7 +567,6 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
         push_to_scaleway = (
             env.get("INPUT_PUSH_TO_SCALEWAY", "").strip().lower() == "true"
         )
-        include_evals = env.get("INPUT_INCLUDE_EVALS", "").strip().lower() == "true"
         raw_pr_number = env.get("INPUT_PR_NUMBER", "").strip()
 
         if raw_pr_number and not PR_NUMBER_RE.match(raw_pr_number):
@@ -582,11 +574,7 @@ def compute_plan(env: Mapping[str, str]) -> PlanResult:
                 f"Invalid pr_number input '{raw_pr_number}': must match ^[1-9][0-9]*$."
             )
 
-        selected_specs = [
-            spec
-            for spec in COMPONENT_CATALOG
-            if spec.is_core or (include_evals and spec.role == "evals")
-        ]
+        selected_specs = [spec for spec in COMPONENT_CATALOG if spec.scw_supported]
         ghcr_push_enabled = False
         scw_push_enabled = push_to_scaleway
 
@@ -993,7 +981,7 @@ def comment_pr_preview(
     ordered_components = load_component_inventories(
         inventory_dir,
         git_sha,
-        expected_components=EXPECTED_CORE_COMPONENTS,
+        expected_components=EXPECTED_SCW_COMPONENTS,
     )
 
     comment_body = render_pr_preview_comment(

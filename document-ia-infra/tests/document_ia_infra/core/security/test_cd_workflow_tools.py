@@ -146,7 +146,7 @@ def test_plan_release_rejects_invalid_tag_and_non_main_commit(cd_mod: Any) -> No
         ("develop", "staging", "staging-"),
     ],
 )
-def test_plan_push_sandbox_and_develop_4_core_images(
+def test_plan_push_sandbox_and_develop_5_scw_images(
     cd_mod: Any, branch: str, expected_env: str, expected_prefix: str
 ) -> None:
     env = _base_env(
@@ -167,7 +167,7 @@ def test_plan_push_sandbox_and_develop_4_core_images(
     else:
         mock_verify_ci.assert_not_called()
     items = plan.matrix["include"]
-    assert len(items) == 4
+    assert len(items) == 5
     assert plan.environment == expected_env
     assert plan.scw_registry_host == "rg.fr-par.scw.cloud"
     artifacts = [item["artifact"] for item in items]
@@ -176,6 +176,7 @@ def test_plan_push_sandbox_and_develop_4_core_images(
         "document-ia-worker",
         "document-ia-remove-ppi",
         "document-ia-replicate-analytics",
+        "document-ia-evals",
     ]
     for item in items:
         assert item["ghcr_should_push"] == "false"
@@ -193,15 +194,19 @@ def test_plan_workflow_dispatch_explicit_pr_and_invalid_pr(cd_mod: Any) -> None:
         GITHUB_REF_TYPE="branch",
         INPUT_PUSH_TO_SCALEWAY="true",
         INPUT_PR_NUMBER="42",
-        INPUT_INCLUDE_EVALS="false",
     )
     plan = cd_mod.compute_plan(env)
-    assert len(plan.matrix["include"]) == 4
+    items = plan.matrix["include"]
+    assert len(items) == 5
+    assert [item["artifact"] for item in items] == [
+        "document-ia-api",
+        "document-ia-worker",
+        "document-ia-remove-ppi",
+        "document-ia-replicate-analytics",
+        "document-ia-evals",
+    ]
     assert plan.environment == "pr-42"
-    assert all(
-        item["scw_tags"].endswith(f":pr-42-{TEST_SHA[:7]}")
-        for item in plan.matrix["include"]
-    )
+    assert all(item["scw_tags"].endswith(f":pr-42-{TEST_SHA[:7]}") for item in items)
 
     for bad_pr in ("0", "-1", "abc", "42;rm -rf /", "042"):
         bad_env = _base_env(
@@ -221,7 +226,6 @@ def test_plan_workflow_dispatch_autodetects_pr_and_falls_back(cd_mod: Any) -> No
         GITHUB_REF_TYPE="branch",
         INPUT_PUSH_TO_SCALEWAY="true",
         INPUT_PR_NUMBER="",
-        INPUT_INCLUDE_EVALS="true",
         GH_TOKEN="ghs_test_token_do_not_log",
     )
     with patch(
@@ -231,7 +235,9 @@ def test_plan_workflow_dispatch_autodetects_pr_and_falls_back(cd_mod: Any) -> No
         plan = cd_mod.compute_plan(env)
 
     assert len(plan.matrix["include"]) == 5
-    assert "document-ia-evals" in [i["artifact"] for i in plan.matrix["include"]]
+    artifacts = [i["artifact"] for i in plan.matrix["include"]]
+    assert "document-ia-evals" in artifacts
+    assert "document-ia-auto-scaler" not in artifacts
     assert plan.environment == "pr-307"
     assert plan.notices == ()
     assert all(
@@ -260,15 +266,22 @@ def test_plan_workflow_dispatch_dry_run_no_scw_credentials_needed(
         "GITHUB_REF_NAME": "feat/dry",
         "GITHUB_REF_TYPE": "branch",
         "INPUT_PUSH_TO_SCALEWAY": "false",
-        "INPUT_INCLUDE_EVALS": "false",
         "SCW_REGISTRY_ENDPOINT": "",
         "SCW_REGISTRY_SECRET_KEY": "",
     }
     plan = cd_mod.compute_plan(env)
-    assert len(plan.matrix["include"]) == 4
+    items = plan.matrix["include"]
+    assert len(items) == 5
+    assert [item["artifact"] for item in items] == [
+        "document-ia-api",
+        "document-ia-worker",
+        "document-ia-remove-ppi",
+        "document-ia-replicate-analytics",
+        "document-ia-evals",
+    ]
     assert plan.environment == "dry-run"
     assert plan.scw_registry_host == ""
-    for item in plan.matrix["include"]:
+    for item in items:
         assert item["ghcr_should_push"] == "false"
         assert item["scw_should_push"] == "false"
 
@@ -340,7 +353,7 @@ def _write_all_6_inventories(
         )
 
 
-def _write_core_4_inventories(
+def _write_scw_5_inventories(
     inventory_dir: Path,
     cd_mod: Any,
     *,
@@ -352,7 +365,7 @@ def _write_core_4_inventories(
 ) -> None:
     inventory_dir.mkdir(parents=True, exist_ok=True)
     for spec in cd_mod.COMPONENT_CATALOG:
-        if not spec.is_core:
+        if not spec.scw_supported:
             continue
         scw_tag = f"{TEST_SCW_ENDPOINT}/{spec.artifact}:pr-{pr_number}-{head_short_sha}"
         scw_digest: str | None = f"{TEST_SCW_ENDPOINT}/{spec.artifact}@sha256:deadbeef"
@@ -713,7 +726,7 @@ def test_plan_pull_request_build_preview_internal_repo(cd_mod: Any) -> None:
         gh_token="ghs_pr_token",
     )
     items = plan.matrix["include"]
-    assert len(items) == 4
+    assert len(items) == 5
     assert plan.environment == "pr-307"
     assert plan.scw_registry_host == "rg.fr-par.scw.cloud"
     assert [item["artifact"] for item in items] == [
@@ -721,6 +734,7 @@ def test_plan_pull_request_build_preview_internal_repo(cd_mod: Any) -> None:
         "document-ia-worker",
         "document-ia-remove-ppi",
         "document-ia-replicate-analytics",
+        "document-ia-evals",
     ]
     for item in items:
         assert item["ghcr_should_push"] == "false"
@@ -809,13 +823,13 @@ def test_plan_pull_request_rejects_wrong_label_fork_invalid_pr_and_invalid_sha(
             cd_mod.compute_plan(env)
 
 
-def test_comment_pr_preview_creates_new_comment_with_4_core_images_and_sanitization(
+def test_comment_pr_preview_creates_new_comment_with_5_scw_images_and_sanitization(
     cd_mod: Any, tmp_path: Path
 ) -> None:
     head_sha = "abcdef0123456789abcdef0123456789abcdef01"
     inv_dir = tmp_path / "inventory"
     comment_path = tmp_path / "pr-preview-comment.md"
-    _write_core_4_inventories(
+    _write_scw_5_inventories(
         inv_dir,
         cd_mod,
         pr_number="307",
@@ -855,11 +869,12 @@ def test_comment_pr_preview_creates_new_comment_with_4_core_images_and_sanitizat
     assert "## 🚀 Scaleway Preview Images (`pr-307` — `abcdef0`)" in body
     assert "| Component | Role | Scaleway Tag | Scaleway Digest |" in body
 
-    # All 4 core components present with full Scaleway tags & digests; non-core excluded
-    for artifact in cd_mod.EXPECTED_CORE_COMPONENTS:
+    # All 5 Scaleway components present with full tags & digests; auto-scaler excluded
+    assert len(cd_mod.EXPECTED_SCW_COMPONENTS) == 5
+    for artifact in cd_mod.EXPECTED_SCW_COMPONENTS:
         assert f"`{artifact}`" in body
         assert f"{TEST_SCW_ENDPOINT}/{artifact}:pr-307-abcdef0" in body
-    assert "document-ia-evals" not in body
+    assert "`document-ia-evals`" in body
     assert "document-ia-auto-scaler" not in body
 
     # Sanitization of backticks, pipes, and newlines + Unavailable fallback
@@ -877,7 +892,7 @@ def test_comment_pr_preview_creates_new_comment_with_4_core_images_and_sanitizat
         "307",
         head_sha,
         cd_mod.load_component_inventories(
-            inv_dir, TEST_SHA, expected_components=cd_mod.EXPECTED_CORE_COMPONENTS
+            inv_dir, TEST_SHA, expected_components=cd_mod.EXPECTED_SCW_COMPONENTS
         ),
         run_url="javascript:alert(1)",
     )
@@ -907,7 +922,7 @@ def test_comment_pr_preview_updates_existing_marked_comment_idempotently(
 ) -> None:
     inv_dir = tmp_path / "inventory"
     comment_path = tmp_path / "pr-preview-comment.md"
-    _write_core_4_inventories(
+    _write_scw_5_inventories(
         inv_dir,
         cd_mod,
         pr_number="307",
@@ -974,10 +989,10 @@ def test_comment_pr_preview_fails_closed_on_missing_inventory_and_invalid_inputs
 ) -> None:
     inv_dir = tmp_path / "inventory"
     comment_path = tmp_path / "pr-preview-comment.md"
-    _write_core_4_inventories(inv_dir, cd_mod)
+    _write_scw_5_inventories(inv_dir, cd_mod)
 
-    # Missing core component inventory
-    (inv_dir / "document-ia-worker-inventory.json").unlink()
+    # Missing Scaleway component inventory (including evals)
+    (inv_dir / "document-ia-evals-inventory.json").unlink()
     with pytest.raises(cd_mod.CDWorkflowError, match="Missing required component"):
         cd_mod.comment_pr_preview(
             {
@@ -989,7 +1004,7 @@ def test_comment_pr_preview_fails_closed_on_missing_inventory_and_invalid_inputs
             comment_path=comment_path,
         )
 
-    _write_core_4_inventories(inv_dir, cd_mod)
+    _write_scw_5_inventories(inv_dir, cd_mod)
 
     # Invalid PR_NUMBER
     for bad_pr in ("", "0", "-5", "abc", "042"):
@@ -1348,3 +1363,30 @@ def test_verify_ci_checks_passed_timeout_and_never_leaks_token(cd_mod: Any) -> N
             )
     assert "HTTP 403" in str(http_exc_info.value)
     assert secret_token not in str(http_exc_info.value)
+
+
+def test_cd_workflow_dispatch_has_no_include_evals_input(cd_mod: Any) -> None:
+    """Verify include_evals input and INPUT_INCLUDE_EVALS env var are removed from document-ia-cd.yml."""
+    workflow_path = WORKFLOWS_DIR / "document-ia-cd.yml"
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+
+    triggers = data.get("on") if "on" in data else data.get(True)
+    assert isinstance(triggers, dict)
+    dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+    assert "include_evals" not in dispatch_inputs
+
+    plan_steps = data["jobs"]["plan"]["steps"]
+    plan_step = next(step for step in plan_steps if step.get("id") == "plan")
+    plan_env = plan_step.get("env", {})
+    assert "INPUT_INCLUDE_EVALS" not in plan_env
+
+    # Ensure scw_supported is the single source of truth on ComponentSpec
+    assert not hasattr(cd_mod.COMPONENT_CATALOG[0], "is_core")
+    assert cd_mod.EXPECTED_SCW_COMPONENTS == (
+        "document-ia-api",
+        "document-ia-worker",
+        "document-ia-remove-ppi",
+        "document-ia-replicate-analytics",
+        "document-ia-evals",
+    )
