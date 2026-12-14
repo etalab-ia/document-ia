@@ -19,10 +19,6 @@ on:
         description: "Optional PR number override (auto-detected from branch when empty)"
         type: string
         default: ""
-      include_evals:
-        description: "Also build (and push if enabled) document-ia-evals"
-        type: boolean
-        default: false
 
 permissions: {}
 
@@ -66,7 +62,6 @@ jobs:
           RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
           INPUT_PUSH_TO_SCALEWAY: ${{ inputs.push_to_scaleway }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
-          INPUT_INCLUDE_EVALS: ${{ inputs.include_evals }}
           PR_LABEL_NAME: ${{ github.event.label.name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
