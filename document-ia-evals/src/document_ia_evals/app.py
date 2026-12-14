@@ -1,6 +1,7 @@
 """Main Streamlit application entry point."""
 
 import streamlit as st
+from streamlit.navigation.page import StreamlitPage
 
 from document_ia_evals.components.auth_ui import (
     render_access_denied_screen,
@@ -35,6 +36,96 @@ st.set_page_config(
     layout=config.LAYOUT,  # pyright: ignore [reportArgumentType]
     initial_sidebar_state="expanded",
 )
+
+
+def build_navigation_pages(
+    user_role: str, enable_evals: bool
+) -> dict[str, list[StreamlitPage]]:
+    """Build the Streamlit navigation pages dictionary based on role and feature flags."""
+    if user_role == "admin":
+        pages: dict[str, list[StreamlitPage]] = {
+            "Home": [
+                st.Page("pages/home.py", title="🏠 Home", default=True),
+            ],
+            "API Playground": [
+                st.Page("pages/run_api_workflow_v2.py", title="📄 Execute Workflow V2"),
+                st.Page(
+                    "pages/retrieve_api_execution.py",
+                    title="🔍 Retrieve Past Execution",
+                ),
+                st.Page(
+                    "pages/run_api_workflow.py",
+                    title="📄 Execute Workflow (Deprecated)",
+                ),
+            ],
+        }
+        if enable_evals:
+            pages["Pipeline Evaluation"] = [
+                st.Page(
+                    "pages/create_dataset_v2.py", title="📝 Create Ground Truth V2"
+                ),
+                st.Page(
+                    "pages/create_dataset.py",
+                    title="📝 Create Ground Truth (Deprecated)",
+                ),
+                st.Page(
+                    "pages/create_predictions_v2.py",
+                    title="🔄 Create New Predictions V2",
+                ),
+                st.Page(
+                    "pages/create_predictions.py",
+                    title="🔄 Create New Predictions (Deprecated)",
+                ),
+                st.Page(
+                    "pages/evaluate_metrics_v2.py",
+                    title="🎯 Evaluate Predictions Metrics V2",
+                ),
+                st.Page(
+                    "pages/evaluate_metrics.py",
+                    title="🎯 Evaluate Predictions Metrics (Deprecated)",
+                ),
+                st.Page(
+                    "pages/review_prediction_errors.py",
+                    title="🔎 Review prediction errors",
+                ),
+                st.Page(
+                    "pages/list_experiments.py",
+                    title="📚 List Previous Evaluations",
+                ),
+            ]
+            pages["Prompt Playground"] = [
+                st.Page("pages/prompt_playground.py", title="⚙️ Prompt Playground"),
+            ]
+            pages["Data"] = [
+                st.Page("pages/export_dataset.py", title="📤 Export Dataset"),
+            ]
+        pages["Tool"] = [
+            st.Page("pages/workflow_generator.py", title="🛠️ Workflow Generator"),
+        ]
+        pages["Administration"] = [
+            st.Page("pages/admin_users.py", title="👥 Accès Console"),
+            st.Page("pages/admin_api_keys.py", title="🔑 Organisation & Clés API"),
+        ]
+        return pages
+
+    # Non-admin users are restricted exclusively to the API Playground
+    return {
+        "API Playground": [
+            st.Page(
+                "pages/run_api_workflow_v2.py",
+                title="📄 Execute Workflow V2",
+                default=True,
+            ),
+            st.Page(
+                "pages/retrieve_api_execution.py",
+                title="🔍 Retrieve Past Execution",
+            ),
+            st.Page(
+                "pages/run_api_workflow.py",
+                title="📄 Execute Workflow (Deprecated)",
+            ),
+        ],
+    }
 
 
 def main():
@@ -123,88 +214,7 @@ def main():
     render_sidebar_user_profile()
 
     # 6. Role-Based Access Control: Admins see all pages, users see only API Playground
-    if user_role == "admin":
-        pages = {
-            "Home": [
-                st.Page("pages/home.py", title="🏠 Home", default=True),
-            ],
-            "API Playground": [
-                st.Page("pages/run_api_workflow_v2.py", title="📄 Execute Workflow V2"),
-                st.Page(
-                    "pages/retrieve_api_execution.py",
-                    title="🔍 Retrieve Past Execution",
-                ),
-                st.Page(
-                    "pages/run_api_workflow.py",
-                    title="📄 Execute Workflow (Deprecated)",
-                ),
-            ],
-            "Pipeline Evaluation": [
-                st.Page(
-                    "pages/create_dataset_v2.py", title="📝 Create Ground Truth V2"
-                ),
-                st.Page(
-                    "pages/create_dataset.py",
-                    title="📝 Create Ground Truth (Deprecated)",
-                ),
-                st.Page(
-                    "pages/create_predictions_v2.py",
-                    title="🔄 Create New Predictions V2",
-                ),
-                st.Page(
-                    "pages/create_predictions.py",
-                    title="🔄 Create New Predictions (Deprecated)",
-                ),
-                st.Page(
-                    "pages/evaluate_metrics_v2.py",
-                    title="🎯 Evaluate Predictions Metrics V2",
-                ),
-                st.Page(
-                    "pages/evaluate_metrics.py",
-                    title="🎯 Evaluate Predictions Metrics (Deprecated)",
-                ),
-                st.Page(
-                    "pages/review_prediction_errors.py",
-                    title="🔎 Review prediction errors",
-                ),
-                st.Page(
-                    "pages/list_experiments.py",
-                    title="📚 List Previous Evaluations",
-                ),
-            ],
-            "Prompt Playground": [
-                st.Page("pages/prompt_playground.py", title="⚙️ Prompt Playground"),
-            ],
-            "Data": [
-                st.Page("pages/export_dataset.py", title="📤 Export Dataset"),
-            ],
-            "Tool": [
-                st.Page("pages/workflow_generator.py", title="🛠️ Workflow Generator"),
-            ],
-            "Administration": [
-                st.Page("pages/admin_users.py", title="👥 Accès Console"),
-                st.Page("pages/admin_api_keys.py", title="🔑 Organisation & Clés API"),
-            ],
-        }
-    else:
-        # Non-admin users are restricted exclusively to the API Playground
-        pages = {
-            "API Playground": [
-                st.Page(
-                    "pages/run_api_workflow_v2.py",
-                    title="📄 Execute Workflow V2",
-                    default=True,
-                ),
-                st.Page(
-                    "pages/retrieve_api_execution.py",
-                    title="🔍 Retrieve Past Execution",
-                ),
-                st.Page(
-                    "pages/run_api_workflow.py",
-                    title="📄 Execute Workflow (Deprecated)",
-                ),
-            ],
-        }
+    pages = build_navigation_pages(user_role, enable_evals=config.ENABLE_EVALS)
 
     pg = st.navigation(pages, position="sidebar")
     pg.run()

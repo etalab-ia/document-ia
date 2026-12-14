@@ -118,7 +118,7 @@ def _render_errors(document: ErrorReviewDocument) -> None:
 
 
 def main() -> None:
-    enforce_page_auth(required_role="admin")
+    enforce_page_auth(required_role="admin", requires_evals=True)
     title = "🔎 Revue des erreurs de prédiction"
     st.set_page_config(page_title=title, page_icon="🔎", layout="wide")
     st.title(title)

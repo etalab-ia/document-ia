@@ -81,6 +81,7 @@ class Config(BaseSettings):
     APP_TITLE: str = Field(default="Streamlit App")
     PAGE_ICON: str = Field(default="📊")
     LAYOUT: str = Field(default="wide")
+    ENABLE_EVALS: bool = Field(default=True)
 
     # Configuration related to the Document IA API
     DOCUMENT_IA_BASE_URL: str = Field(

@@ -236,6 +236,7 @@ services:
       S3_BUCKET_NAME: ${S3_BUCKET_NAME:-document-ia}
       S3_REGION: ${S3_REGION_NAME:-us-east-1}
       LOKI_LOGGING_ENABLED: "false"
+      ENABLE_EVALS: ${ENABLE_EVALS:-true}
       AUTH_BYPASS_LOCAL: ${AUTH_BYPASS_LOCAL:-false}
       PROCONNECT_CLIENT_ID: ${PROCONNECT_CLIENT_ID:-local-evals-client}
       PROCONNECT_CLIENT_SECRET: ${PROCONNECT_CLIENT_SECRET:-local-evals-secret}  # ggignore

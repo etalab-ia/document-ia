@@ -22,7 +22,7 @@ st.set_page_config(
 
 
 def main():
-    enforce_page_auth(required_role="admin")
+    enforce_page_auth(required_role="admin", requires_evals=True)
     """Main export dataset page."""
 
     st.title("📥 Export Dataset")

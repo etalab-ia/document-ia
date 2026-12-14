@@ -19,23 +19,29 @@ def main():
     # Main content
     st.title("🏠 Welcome to Document IA Evals")
 
-    st.markdown("""
-    ### Main features
-    - Execute a workflow on a document
-    - Retrieve results of an execution
-    - Create ground truth
-    - Create new predictions
+    features = [
+        "- Execute a workflow on a document",
+        "- Retrieve results of an execution",
+    ]
+    if config.ENABLE_EVALS:
+        features.extend(
+            [
+                "- Create ground truth",
+                "- Create new predictions",
+            ]
+        )
+    features_markdown = "\n".join(features)
 
-    ### Quick Start
-
-    ```bash
-    # Install dependencies
-    poetry install
-
-    # Run the application
-    poetry run streamlit run src/document_ia_evals/app.py
-    ```
-    """)
+    st.markdown(
+        f"### Main features\n{features_markdown}\n\n"
+        "### Quick Start\n\n"
+        "```bash\n"
+        "# Install dependencies\n"
+        "poetry install\n\n"
+        "# Run the application\n"
+        "poetry run streamlit run src/document_ia_evals/app.py\n"
+        "```"
+    )
 
     if config.ALLOW_INSECURE_REQUESTS is True:
         st.info(

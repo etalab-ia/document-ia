@@ -141,7 +141,7 @@ def render_results(results: dict, metric_name: str) -> None:
 
 
 def main():
-    enforce_page_auth(required_role="admin")
+    enforce_page_auth(required_role="admin", requires_evals=True)
     """Main evaluation page (V2)."""
 
     st.title("🎯 Evaluate Predictions Metrics V2")

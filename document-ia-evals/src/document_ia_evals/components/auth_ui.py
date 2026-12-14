@@ -7,6 +7,7 @@ from document_ia_evals.services.auth_service import (
     is_local_bypass_allowed,
     record_logout,
 )
+from document_ia_evals.utils.config import config
 
 
 def _get_context_metadata() -> tuple[str | None, str | None]:
@@ -83,9 +84,21 @@ def render_access_denied_screen(email: str, reason: str) -> None:
             st.logout()
 
 
-def enforce_page_auth(required_role: str | None = None) -> None:
+def _enforce_evals_enabled(requires_evals: bool) -> None:
+    """Stop page execution if the evals feature flag is disabled."""
+    if requires_evals and not config.ENABLE_EVALS:
+        st.error("⛔ La brique d'évaluation est désactivée sur cet environnement.")
+        st.stop()
+
+
+def enforce_page_auth(
+    required_role: str | None = None,
+    *,
+    requires_evals: bool = False,
+) -> None:
     """Defense-in-depth security guard for individual page execution."""
     if is_local_bypass_allowed():
+        _enforce_evals_enabled(requires_evals)
         return
 
     is_logged_in = bool(getattr(st.user, "is_logged_in", False))
@@ -108,6 +121,8 @@ def enforce_page_auth(required_role: str | None = None) -> None:
     if required_role == "admin" and role != "admin":
         st.error("⛔ Accès refusé : cette page est réservée aux administrateurs.")
         st.stop()
+
+    _enforce_evals_enabled(requires_evals)
 
 
 def render_sidebar_user_profile() -> None:

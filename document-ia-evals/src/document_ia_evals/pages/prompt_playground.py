@@ -548,7 +548,7 @@ def _document_type_from_override(
 
 
 def main() -> None:
-    enforce_page_auth(required_role="admin")
+    enforce_page_auth(required_role="admin", requires_evals=True)
     title = "Amélioration du prompt d'extraction (Workflow API)"
     st.set_page_config(page_title=title, page_icon="🔄")
     st.title(title)
