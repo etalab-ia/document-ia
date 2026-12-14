@@ -7,6 +7,7 @@ from document_ia_schemas import SupportedDocumentType
     ("raw_value", "expected"),
     [
         ("autre", SupportedDocumentType.AUTRE),
+        ("attestation_demande_logement_social", SupportedDocumentType.ATTESTATION_DEMANDE_LOGEMENT_SOCIAL),
         ("quittance_loyer", SupportedDocumentType.QUITTANCE_LOYER),
         ("attestation_hebergement", SupportedDocumentType.ATTESTATION_HEBERGEMENT),
         ("taxe_fonciere", SupportedDocumentType.TAXE_FONCIERE),

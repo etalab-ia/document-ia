@@ -76,6 +76,7 @@ print(schema.get_json_schema_dict())
 | Identifiant | Nom | Module |
 |-------------|-----|--------|
 | `attestation_contrat_energie` | Attestation de contrat d'énergie | `document_ia_schemas.attestation_contrat_energie` |
+| `attestation_demande_logement_social` | Attestation de demande de logement social | `document_ia_schemas.attestation_demande_logement_social` |
 | `attestation_hebergement` | Attestation d'hebergement | `document_ia_schemas.attestation_hebergement` |
 | `avis_imposition` | Avis d'imposition | `document_ia_schemas.avis_imposition` |
 | `bulletin_salaire` | Bulletin de salaire | `document_ia_schemas.bulletin_salaire` |

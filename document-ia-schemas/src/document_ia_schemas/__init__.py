@@ -79,6 +79,7 @@ class SupportedDocumentType(str, Enum):
     BULLETIN_SALAIRE = "bulletin_salaire"
     VISALE = "visale_certificate"
     QUITTANCE_LOYER = "quittance_loyer"
+    ATTESTATION_DEMANDE_LOGEMENT_SOCIAL = "attestation_demande_logement_social"
     FACTURE_ENERGIE = "facture_energie"
     ATTESTATION_CONTRAT_ENERGIE = "attestation_contrat_energie"
     ATTESTATION_HEBERGEMENT = "attestation_hebergement"
