@@ -85,6 +85,7 @@ class SupportedDocumentType(str, Enum):
     TAXE_FONCIERE = "taxe_fonciere"
     CARTE_GRISE = "carte_grise"
     DECISION_COMED = "decision_comed"
+    ATTESTATION_CAF_MSA = "attestation_caf_msa"
     AUTRE = "autre"
 
     @staticmethod
