@@ -1,13 +1,43 @@
+import asyncio
 import base64
 import hashlib
 import hmac
 import re
 import secrets
+import threading
+import time
+import weakref
+from collections import OrderedDict
 
 from argon2 import PasswordHasher
 
 from document_ia_api.core.config import api_key_settings
 from document_ia_infra.data.api_key.dto.api_key_dto import ApiKeyDTO
+
+VERIFICATION_CACHE_TTL_SECONDS: float = 60.0
+VERIFICATION_CACHE_MAX_SIZE: int = 512
+
+_verification_cache: OrderedDict[str, float] = OrderedDict()
+_verification_cache_lock = threading.Lock()
+_argon2_semaphores: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
+
+
+def clear_api_key_verification_cache() -> None:
+    """Clear the in-process API key verification cache."""
+    with _verification_cache_lock:
+        _verification_cache.clear()
+
+
+def _get_argon2_semaphore() -> asyncio.Semaphore:
+    """Return a per-event-loop semaphore serializing Argon2id verifications."""
+    loop = asyncio.get_running_loop()
+    semaphore = _argon2_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(1)
+        _argon2_semaphores[loop] = semaphore
+    return semaphore
 
 
 class ApiKeyHelper:
@@ -19,6 +49,11 @@ class ApiKeyHelper:
         self.key_re = re.compile(
             r"^dia_(dev|staging|sandbox|prod)_(\d+)_[A-Z2-7]{8}_[A-Z2-7]{40,64}_[A-Z2-7]{4}\Z"
         )
+
+    @staticmethod
+    def clear_verification_cache() -> None:
+        """Clear the in-process API key verification cache."""
+        clear_api_key_verification_cache()
 
     def _parse_and_validate(self, presented: object) -> tuple[str, int, str, str, str]:
         """Parse and validate structural, environment, version, and prefix invariants."""
@@ -62,6 +97,56 @@ class ApiKeyHelper:
             hashlib.sha256,
         ).hexdigest()
 
+    @staticmethod
+    def _compute_verification_cache_key(api_key_dto: ApiKeyDTO, mac: str) -> str:
+        """Derive a non-reversible cache key from DB record identity, hash, and MAC."""
+        payload = f"{api_key_dto.id}:{api_key_dto.key_hash}:{mac}".encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _is_verification_cached(cache_key: str) -> bool:
+        now = time.monotonic()
+        with _verification_cache_lock:
+            expires_at = _verification_cache.get(cache_key)
+            if expires_at is None:
+                return False
+            if now >= expires_at:
+                del _verification_cache[cache_key]
+                return False
+            _verification_cache.move_to_end(cache_key)
+            return True
+
+    @staticmethod
+    def _cache_verification_success(cache_key: str) -> None:
+        if VERIFICATION_CACHE_TTL_SECONDS <= 0 or VERIFICATION_CACHE_MAX_SIZE <= 0:
+            return
+        now = time.monotonic()
+        with _verification_cache_lock:
+            _verification_cache[cache_key] = now + VERIFICATION_CACHE_TTL_SECONDS
+            _verification_cache.move_to_end(cache_key)
+            while len(_verification_cache) > VERIFICATION_CACHE_MAX_SIZE:
+                _verification_cache.popitem(last=False)
+
+    def _prepare_verification(
+        self, presented: str, api_key_dto: ApiKeyDTO
+    ) -> tuple[str, str] | None:
+        try:
+            env, version, prefix, body, chk = self._parse_and_validate(presented)
+        except ValueError:
+            return None
+
+        if prefix != api_key_dto.prefix:
+            return None
+
+        signing_payload = self._get_signing_payload(env, version, prefix, body)
+        expected_chk = self._compute_checksum(signing_payload)
+        if not hmac.compare_digest(expected_chk, chk):
+            return None
+
+        mac = self._compute_mac(signing_payload)
+        cache_key = self._compute_verification_cache_key(api_key_dto, mac)
+        return mac, cache_key
+
     def generate_new_api_key(self) -> tuple[str, str, str, str]:
         """Generates a new API key."""
         env = api_key_settings.APP_ENV
@@ -84,25 +169,47 @@ class ApiKeyHelper:
         return presented, prefix, chk, key_hash
 
     def verify_api_key(self, presented: str, api_key_dto: ApiKeyDTO) -> bool:
-        try:
-            env, version, prefix, body, chk = self._parse_and_validate(presented)
-        except ValueError:
+        prepared = self._prepare_verification(presented, api_key_dto)
+        if prepared is None:
             return False
 
-        if prefix != api_key_dto.prefix:
-            return False
+        mac, cache_key = prepared
+        if self._is_verification_cached(cache_key):
+            return True
 
-        signing_payload = self._get_signing_payload(env, version, prefix, body)
-        expected_chk = self._compute_checksum(signing_payload)
-        if not hmac.compare_digest(expected_chk, chk):
-            return False
-
-        mac = self._compute_mac(signing_payload)
         try:
             ok = self.ph.verify(api_key_dto.key_hash, mac)
-            return ok
         except Exception:
             return False
+
+        if ok:
+            self._cache_verification_success(cache_key)
+        return ok
+
+    async def verify_api_key_async(
+        self, presented: str, api_key_dto: ApiKeyDTO
+    ) -> bool:
+        """Verify an API key without blocking the event loop and with bounded Argon2 concurrency."""
+        prepared = self._prepare_verification(presented, api_key_dto)
+        if prepared is None:
+            return False
+
+        mac, cache_key = prepared
+        if self._is_verification_cached(cache_key):
+            return True
+
+        async with _get_argon2_semaphore():
+            if self._is_verification_cached(cache_key):
+                return True
+
+            try:
+                ok = await asyncio.to_thread(self.ph.verify, api_key_dto.key_hash, mac)
+            except Exception:
+                return False
+
+            if ok:
+                self._cache_verification_success(cache_key)
+            return ok
 
     def get_key_encoding(self, presented: str) -> tuple[str, str]:
         """This method is used for initialization of the database with an api key present in .env file.
