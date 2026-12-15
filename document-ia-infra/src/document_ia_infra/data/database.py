@@ -1,12 +1,12 @@
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import contextmanager
-from typing import Dict, Any, Generator, Optional
+from typing import Any, Dict, Generator, Optional
 
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.asyncio.session import AsyncSession
-from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from document_ia_infra.data.data_settings import (
@@ -17,6 +17,37 @@ from document_ia_infra.data.data_settings import database_settings as settings
 from document_ia_infra.data.schema_validation import validate_schema_identifier
 
 logger = logging.getLogger(__name__)
+
+_VALID_PSYCOPG2_SSL_MODES = frozenset(
+    {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+)
+
+
+def build_sync_connect_args(
+    db_settings: DatabaseSettings,
+    base_connect_args: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build psycopg2-compatible ``connect_args`` from ``DatabaseSettings``."""
+    sync_connect_args: dict[str, Any] = (
+        dict(base_connect_args) if base_connect_args is not None else {}
+    )
+    sync_connect_args.pop("ssl", None)
+
+    if db_settings.POSTGRES_SSL_MODE:
+        ssl_mode = db_settings.POSTGRES_SSL_MODE.strip().lower()
+        if ssl_mode not in _VALID_PSYCOPG2_SSL_MODES:
+            raise ValueError(
+                "Invalid POSTGRES_SSL_MODE value. "
+                f"Expected one of: {sorted(_VALID_PSYCOPG2_SSL_MODES)}."
+            )
+        sync_connect_args["sslmode"] = ssl_mode
+
+    if db_settings.POSTGRES_SCHEMA:
+        schema = validate_schema_identifier(db_settings.POSTGRES_SCHEMA)
+        sync_connect_args.pop("server_settings", None)
+        sync_connect_args["options"] = f'-c search_path="{schema}",public'
+
+    return sync_connect_args
 
 
 class Base(DeclarativeBase):
@@ -88,12 +119,14 @@ class DatabaseManager:
         if self._sync_engine is not None and self._sync_session_factory is not None:
             return
         sync_engine_kwargs = {**self.engine_kwargs}
-        if self.db_settings.POSTGRES_SCHEMA:
-            schema = validate_schema_identifier(self.db_settings.POSTGRES_SCHEMA)
-            sync_connect_args = dict(sync_engine_kwargs.get("connect_args", {}))
-            sync_connect_args.pop("server_settings", None)
-            sync_connect_args["options"] = f'-c search_path="{schema}",public'
+        sync_connect_args = build_sync_connect_args(
+            self.db_settings,
+            base_connect_args=sync_engine_kwargs.get("connect_args"),
+        )
+        if sync_connect_args:
             sync_engine_kwargs["connect_args"] = sync_connect_args
+        else:
+            sync_engine_kwargs.pop("connect_args", None)
         # NullPool to avoid holding connections in sync contexts
         sync_engine_kwargs["poolclass"] = NullPool
         self._sync_engine = create_engine(
