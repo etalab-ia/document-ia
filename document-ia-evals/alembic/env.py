@@ -2,15 +2,14 @@
 
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
-
 from alembic import context
 from dotenv import load_dotenv
+from sqlalchemy import create_engine, pool
 
 load_dotenv()
 
 from document_ia_infra.data.data_settings import database_settings  # noqa: E402
+from document_ia_infra.data.database import build_sync_connect_args  # noqa: E402
 
 # Import models for autogenerate support
 from document_ia_evals.database.models import Base  # noqa: E402
@@ -18,15 +17,21 @@ from document_ia_evals.database.models import Base  # noqa: E402
 # this is the Alembic Config object
 config = context.config
 
-# Set the database URL from environment variable
-config.set_main_option("sqlalchemy.url", database_settings.get_database_url())
-
 # Interpret the config file for Python logging.
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Add your model's MetaData object here for 'autogenerate' support
 target_metadata = Base.metadata
+
+
+def get_url() -> str:
+    url = config.attributes.get("sqlalchemy_url")
+    if not url:
+        url = config.get_main_option("sqlalchemy.url")
+    if not url:
+        url = database_settings.get_database_url(async_connection=False)
+    return str(url)
 
 
 def run_migrations_offline() -> None:
@@ -40,7 +45,7 @@ def run_migrations_offline() -> None:
     Calls to context.execute() here emit the given string to the
     script output.
     """
-    url = config.get_main_option("sqlalchemy.url")
+    url = get_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -58,17 +63,21 @@ def run_migrations_online() -> None:
     In this scenario we need to create an Engine
     and associate a connection with the context.
     """
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
+    connect_args = build_sync_connect_args(database_settings)
+    connectable = create_engine(
+        get_url(),
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
 
-    with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
+    try:
+        with connectable.connect() as connection:
+            context.configure(connection=connection, target_metadata=target_metadata)
 
-        with context.begin_transaction():
-            context.run_migrations()
+            with context.begin_transaction():
+                context.run_migrations()
+    finally:
+        connectable.dispose()
 
 
 if context.is_offline_mode():
