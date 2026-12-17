@@ -90,6 +90,14 @@ print(schema.get_json_schema_dict())
 | `quittance_loyer` | Quittance de loyer | `document_ia_schemas.quittance_loyer` |
 | `taxe_fonciere` | Taxe fonciere | `document_ia_schemas.taxe_fonciere` |
 | `visale_certificate` | Certificat de garantie Visale | `document_ia_schemas.visale_certificate` |
+| `dsac_agrement_ato` | Certificat d'organisme de formation agréé (ATO, EASA Form 143) | `document_ia_schemas.dsac_agrement_ato` |
+| `dsac_agrement_fstd` | Certificat de qualification de simulateur de vol (FSTD, EASA Form 145) | `document_ia_schemas.dsac_agrement_fstd` |
+| `dsac_agrement_lpo` | Certificat d'organisme d'évaluation des compétences linguistiques | `document_ia_schemas.dsac_agrement_lpo` |
+| `dsac_attestation_formation_fcl` | Attestation de formation de pilote, d'instructeur ou d'examinateur | `document_ia_schemas.dsac_attestation_formation_fcl` |
+| `dsac_carnet_de_vol` | Carnet de vol de pilote | `document_ia_schemas.dsac_carnet_de_vol` |
+| `dsac_certificat_med` | Certificat médical de pilote (Part-MED) | `document_ia_schemas.dsac_certificat_med` |
+| `dsac_certificat_theorique_fcl` | Attestation de réussite à l'examen théorique de pilote (Part-FCL) | `document_ia_schemas.dsac_certificat_theorique_fcl` |
+| `dsac_compte_rendu_epreuve_pratique_fcl` | Compte rendu d'épreuve pratique de pilote (Part-FCL) | `document_ia_schemas.dsac_compte_rendu_epreuve_pratique_fcl` |
 
 Chaque type expose un modèle Pydantic décrivant les champs standardisés, avec alias et exemples pour faciliter les prompts.
 
