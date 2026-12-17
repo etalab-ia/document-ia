@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from document_ia_schemas import BaseDocumentTypeSchema
 from document_ia_schemas.base_document_type_schema import FuzzyDate
 from document_ia_schemas.field_metrics import Metric
+from document_ia_schemas.identity import Identity
 
 
 class CNIModel(BaseModel):
@@ -33,6 +34,16 @@ class CNIModel(BaseModel):
         default=None,
         description="Prénom du titulaire, uniquement le premier s'il y en a plusieurs",
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
+    )
+    identite_titulaire: Identity = Field(
+        default=None,
+        description="Identité du titulaire de la carte (nom et prénoms)",
+        json_schema_extra={
+            "metrics": [
+                Metric.TOKEN_SET_EQUALITY,
+                Metric.LEVENSHTEIN_DISTANCE,
+            ]
+        },
     )
     date_naissance: FuzzyDate = Field(
         description="Date de naissance du titulaire (format JJ MM AAAA). Si absente renseigner `null`.",
@@ -70,17 +81,19 @@ class CNIExtractSchema(BaseDocumentTypeSchema[CNIModel]):
     ]
     examples: list[CNIModel] = [
         CNIModel(
-            numero_document="123456789012",
+            numero_document="X4RTBP999",
             date_delivrance=date(2010, 1, 1),
             date_expiration=date(2020, 1, 1),
             nom="DUPONT",
             prenom="JEAN",
+            identite_titulaire="DUPONT JEAN PATRICK",
             date_naissance=date(1990, 1, 1),
             lieu_naissance="PARIS 15e",
             nationalite="FRANÇAISE",
             bande_mrz=(
-                "IDFRADUPONT<<JEAN<ROBIN<ADRIEN<<<><><<<<<>>>123456789012FRA"
-                "0002152F2809160<<<<<<<<<<<<<<00"
+                "IDFRAX4RTBP9990<<<<<<<<<<<<<<<"
+                "9001011M2001012FRA<<<<<<<<<<<8"
+                "DUPONT<<JEAN<PATRICK<<<<<<<<<<"
             ),
         )
     ]

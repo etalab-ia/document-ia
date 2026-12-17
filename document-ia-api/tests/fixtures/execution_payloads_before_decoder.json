@@ -92,6 +92,11 @@
                 "type": "string"
               },
               {
+                "name": "identite_titulaire",
+                "value": null,
+                "type": "string"
+              },
+              {
                 "name": "date_naissance",
                 "value": "1990-01-02",
                 "type": "date"
@@ -156,6 +161,11 @@
               {
                 "name": "prenom",
                 "value": "Alice",
+                "type": "string"
+              },
+              {
+                "name": "identite_titulaire",
+                "value": null,
                 "type": "string"
               },
               {
