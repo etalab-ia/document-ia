@@ -10,18 +10,15 @@ from document_ia_schemas.identity import Identity
 
 
 class PasseportModel(BaseModel):
-    numero_document: Optional[str] = Field(
-        default=None,
+    numero_document: str = Field(
         description="Identifiant unique / Numéro du passeport (format alphanumérique)",
         json_schema_extra={"metrics": Metric.COMPARE_NUMBER},
     )
-    nom: Optional[str] = Field(
-        default=None,
+    nom: str = Field(
         description="Nom de famille du titulaire (en majuscules sur le document)",
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
-    prenom: Optional[str] = Field(
-        default=None,
+    prenom: str = Field(
         description="Prénom du titulaire (premier prénom)",
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
@@ -39,13 +36,11 @@ class PasseportModel(BaseModel):
         description="Lieu de naissance du titulaire (ville)",
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
-    nationalite: Optional[str] = Field(
-        default=None,
+    nationalite: str = Field(
         description="Nationalité du titulaire",
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
-    bande_mrz: Optional[str] = Field(
-        default=None,
+    bande_mrz: str = Field(
         description="Bande MRZ du passeport",
         json_schema_extra={"metrics": Metric.MRZ_EQUALITY},
     )
