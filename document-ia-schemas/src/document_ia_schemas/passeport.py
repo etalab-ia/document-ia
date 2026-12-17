@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Type
 
 from pydantic import BaseModel, Field
@@ -73,19 +74,19 @@ class PasseportExtractSchema(BaseDocumentTypeSchema[PasseportModel]):
     ]
     examples: list[PasseportModel] = [
         PasseportModel(
-            numero_document="123456789012",
+            numero_document="10AB12345",
             nom="DUPONT",
             prenom="JEAN",
             identite_titulaire="DUPONT JEAN PATRICK",
             lieu_naissance="PARIS 15e",
             nationalite="Française",
             bande_mrz=(
-                "P<FRADUPONT<<JEAN<ROBIN<ADRIEN<<<><><<<<<>>>123456789012FRA"
-                "0002152F2809160<<<<<<<<<<<<<<00"
+                "P<FRADUPONT<<JEAN<PATRICK<<<<<<<<<<<<<<<<<<<"
+                "10AB123457FRA9001011M2001012<<<<<<<<<<<<<<04"
             ),
-            date_delivrance="2010-01-01",
-            date_expiration="2020-01-01",
-            date_naissance="1990-01-01",
+            date_delivrance=date(2010, 1, 1),
+            date_expiration=date(2020, 1, 1),
+            date_naissance=date(1990, 1, 1),
         )
     ]
     document_model: Type[PasseportModel] = PasseportModel

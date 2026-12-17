@@ -81,7 +81,7 @@ class CNIExtractSchema(BaseDocumentTypeSchema[CNIModel]):
     ]
     examples: list[CNIModel] = [
         CNIModel(
-            numero_document="123456789012",
+            numero_document="X4RTBP999",
             date_delivrance=date(2010, 1, 1),
             date_expiration=date(2020, 1, 1),
             nom="DUPONT",
@@ -91,8 +91,9 @@ class CNIExtractSchema(BaseDocumentTypeSchema[CNIModel]):
             lieu_naissance="PARIS 15e",
             nationalite="FRANÇAISE",
             bande_mrz=(
-                "IDFRADUPONT<<JEAN<ROBIN<ADRIEN<<<><><<<<<>>>123456789012FRA"
-                "0002152F2809160<<<<<<<<<<<<<<00"
+                "IDFRAX4RTBP9990<<<<<<<<<<<<<<<"
+                "9001011M2001012FRA<<<<<<<<<<<8"
+                "DUPONT<<JEAN<PATRICK<<<<<<<<<<"
             ),
         )
     ]

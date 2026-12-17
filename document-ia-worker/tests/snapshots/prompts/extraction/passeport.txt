@@ -68,13 +68,13 @@ Voici des exemples de réponses attendues :
 Exemple 1 :
 ```
 {
-  "numero_document": "123456789012",
+  "numero_document": "10AB12345",
   "nom": "DUPONT",
   "prenom": "JEAN",
   "identite_titulaire": "DUPONT JEAN PATRICK",
   "lieu_naissance": "PARIS 15e",
   "nationalite": "Française",
-  "bande_mrz": "P\u003cFRADUPONT\u003c\u003cJEAN\u003cROBIN\u003cADRIEN\u003c\u003c\u003c\u003e\u003c\u003e\u003c\u003c\u003c\u003c\u003c\u003e\u003e\u003e123456789012FRA0002152F2809160\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c00",
+  "bande_mrz": "P\u003cFRADUPONT\u003c\u003cJEAN\u003cPATRICK\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c10AB123457FRA9001011M2001012\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c04",
   "date_delivrance": "2010-01-01",
   "date_expiration": "2020-01-01",
   "date_naissance": "1990-01-01"
