@@ -16,6 +16,7 @@ GENERIC_CLASSIFICATION_MODEL: list[SupportedDocumentType] = [
     SupportedDocumentType.AVIS_IMPOSITION,
     SupportedDocumentType.ATTESTATION_AFFILIATION,
     SupportedDocumentType.BULLETIN_SALAIRE,
+    SupportedDocumentType.CV,
     SupportedDocumentType.VISALE,
     SupportedDocumentType.QUITTANCE_LOYER,
     SupportedDocumentType.FACTURE_ENERGIE,
