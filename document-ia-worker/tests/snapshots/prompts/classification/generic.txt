@@ -4,6 +4,7 @@ Tu es un agent spécialisé dans la classification de documents. Ta mission est 
 - passeport
 - permis_conduire
 - avis_imposition
+- attestation_affiliation
 - bulletin_salaire
 - visale_certificate
 - quittance_loyer
@@ -61,6 +62,14 @@ Tu es un agent spécialisé dans la classification de documents. Ta mission est 
 - Mentionne le revenu fiscal de référence (RFR)
 - Date de mise en recouvrement de l'impôt
 - Peut contenir un QR code pour vérification en ligne
+
+**Attestation d'affiliation** (attestation_affiliation)
+- Document officiel attestant de l'affiliation d'une structure à un organisme d'affiliation
+- Contient les informations de la structure affiliée : nom, président, adresse, numéro SIRET
+- Contient les informations de l'organisme d'affiliation : nom, adresse, téléphone, email
+- Date d'émission du document
+- Période de validité de l'attestation (date de début et date de fin)
+- Document généralement émis par une fédération, une association ou un organisme officiel
 
 **Bulletin de salaire** (bulletin_salaire)
 - Document officiel de paie (Fiche de paie / Bulletin de salaire)
