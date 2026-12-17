@@ -115,10 +115,12 @@ class ApiKeyService:
                 prefix
             )
 
-            if not api_key_dto:
+            if not api_key_dto or api_key_dto.status != ApiKeyStatus.ACTIVE:
                 return None
 
-            if self.api_key_helper.verify_api_key(presented_key, api_key_dto):
+            if await self.api_key_helper.verify_api_key_async(
+                presented_key, api_key_dto
+            ):
                 if self.api_key_helper.is_legacy_v1_key(presented_key):
                     logger.warning(
                         "Authenticated with legacy v1 API key (id=%s, prefix=%s, organization_id=%s); schedule rotation to v2",
