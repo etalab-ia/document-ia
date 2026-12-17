@@ -91,6 +91,14 @@ class SupportedDocumentType(str, Enum):
     LICENCE_NAVIGANT_FCL = "licence_navigant_fcl"
     ATTESTATION_CAF_MSA = "attestation_caf_msa"
     ATTESTATION_DEMANDE_LOGEMENT_SOCIAL = "attestation_demande_logement_social"
+    DSAC_AGREMENT_ATO = "dsac_agrement_ato"
+    DSAC_AGREMENT_FSTD = "dsac_agrement_fstd"
+    DSAC_AGREMENT_LPO = "dsac_agrement_lpo"
+    DSAC_CERTIFICAT_MED = "dsac_certificat_med"
+    DSAC_CERTIFICAT_THEORIQUE_FCL = "dsac_certificat_theorique_fcl"
+    DSAC_ATTESTATION_FORMATION_FCL = "dsac_attestation_formation_fcl"
+    DSAC_COMPTE_RENDU_EPREUVE_PRATIQUE_FCL = "dsac_compte_rendu_epreuve_pratique_fcl"
+    DSAC_CARNET_DE_VOL = "dsac_carnet_de_vol"
     AUTRE = "autre"
 
     @staticmethod
