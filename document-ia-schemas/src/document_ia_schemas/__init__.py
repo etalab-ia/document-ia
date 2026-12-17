@@ -90,6 +90,7 @@ class SupportedDocumentType(str, Enum):
     DECISION_COMED = "decision_comed"
     LICENCE_NAVIGANT_FCL = "licence_navigant_fcl"
     ATTESTATION_CAF_MSA = "attestation_caf_msa"
+    ATTESTATION_DEMANDE_LOGEMENT_SOCIAL = "attestation_demande_logement_social"
     AUTRE = "autre"
 
     @staticmethod
