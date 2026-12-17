@@ -55,7 +55,10 @@ class AttestationAffiliationModel(BaseModel):
         description="Date de fin de validité de l'attestation (format JJ/MM/AAAA). Si absente, renseigner `null`.",
     )
 
-class AttestationAffiliationExtractSchema(BaseDocumentTypeSchema[AttestationAffiliationModel]):
+
+class AttestationAffiliationExtractSchema(
+    BaseDocumentTypeSchema[AttestationAffiliationModel]
+):
     type: str = "attestation_affiliation"
     name: str = "Attestation d'affiliation"
     description: list[str] = [
@@ -95,4 +98,3 @@ class AttestationAffiliationExtractSchema(BaseDocumentTypeSchema[AttestationAffi
         ),
     ]
     document_model: Type[AttestationAffiliationModel] = AttestationAffiliationModel
-
