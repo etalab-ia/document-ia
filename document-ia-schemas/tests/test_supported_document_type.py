@@ -10,6 +10,7 @@ from document_ia_schemas import SupportedDocumentType
         ("quittance_loyer", SupportedDocumentType.QUITTANCE_LOYER),
         ("attestation_hebergement", SupportedDocumentType.ATTESTATION_HEBERGEMENT),
         ("taxe_fonciere", SupportedDocumentType.TAXE_FONCIERE),
+        ("attestation_caf_msa", SupportedDocumentType.ATTESTATION_CAF_MSA),
     ],
 )
 def test_supported_document_type_from_str_accepts_known_values(raw_value, expected):
