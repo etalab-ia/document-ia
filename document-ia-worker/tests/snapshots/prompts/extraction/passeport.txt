@@ -3,6 +3,7 @@ Tu es un agent spécialisé dans l'extraction de données à partir de Passeport
 - **numero_document** : Identifiant unique / Numéro du passeport (format alphanumérique)
 - **nom** : Nom de famille du titulaire (en majuscules sur le document)
 - **prenom** : Prénom du titulaire (premier prénom)
+- **identite_titulaire** : Identité du titulaire du passeport (nom et prénoms)
 - **lieu_naissance** : Lieu de naissance du titulaire (ville)
 - **nationalite** : Nationalité du titulaire
 - **bande_mrz** : Bande MRZ du passeport
@@ -50,6 +51,7 @@ Réponds UNIQUEMENT avec un objet JSON au format suivant :
   "numero_document": "string",
   "nom": "string",
   "prenom": "string",
+  "identite_titulaire": "string",
   "lieu_naissance": "string",
   "nationalite": "string",
   "bande_mrz": "string",
@@ -69,6 +71,7 @@ Exemple 1 :
   "numero_document": "123456789012",
   "nom": "DUPONT",
   "prenom": "JEAN",
+  "identite_titulaire": "DUPONT JEAN PATRICK",
   "lieu_naissance": "PARIS 15e",
   "nationalite": "Française",
   "bande_mrz": "P\u003cFRADUPONT\u003c\u003cJEAN\u003cROBIN\u003cADRIEN\u003c\u003c\u003c\u003e\u003c\u003e\u003c\u003c\u003c\u003c\u003c\u003e\u003e\u003e123456789012FRA0002152F2809160\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c00",
