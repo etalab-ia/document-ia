@@ -89,6 +89,7 @@ class SupportedDocumentType(str, Enum):
     CARTE_GRISE = "carte_grise"
     DECISION_COMED = "decision_comed"
     LICENCE_NAVIGANT_FCL = "licence_navigant_fcl"
+    ATTESTATION_CAF_MSA = "attestation_caf_msa"
     AUTRE = "autre"
 
     @staticmethod
