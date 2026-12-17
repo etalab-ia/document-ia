@@ -85,6 +85,7 @@ class SupportedDocumentType(str, Enum):
     CV = "cv"
     ATTESTATION_HEBERGEMENT = "attestation_hebergement"
     TAXE_FONCIERE = "taxe_fonciere"
+    DEVIS_PAC = "devis_pac"
     CARTE_GRISE = "carte_grise"
     DECISION_COMED = "decision_comed"
     AUTRE = "autre"
