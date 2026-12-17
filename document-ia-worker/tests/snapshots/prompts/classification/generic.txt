@@ -6,6 +6,7 @@ Tu es un agent spécialisé dans la classification de documents. Ta mission est 
 - avis_imposition
 - attestation_affiliation
 - bulletin_salaire
+- cv
 - visale_certificate
 - quittance_loyer
 - facture_energie
@@ -77,6 +78,12 @@ Tu es un agent spécialisé dans la classification de documents. Ta mission est 
 - Présence d'un tableau avec des colonnes (libellé, base, taux, montant)
 - Contient des montants Brut, Net Imposable et Net à Payer
 - Mentionne souvent l'URSSAF, la CSG, la CRDS
+
+**CV (Expériences et Compétences)** (cv)
+- Document CV (Curriculum Vitae) contenant les informations professionnelles
+- Extrait les expériences professionnelles avec poste, employeur, secteur et description
+- Extrait la liste des compétences
+- Format PDF ou document texte standard
 
 **Certificat de garantie Visale** (visale_certificate)
 - Doit obligatoirement contenir l'intégralité du certificat officiel Action Logement, même si le document comporte également des captures d'écran web/mobile ou des e-mails parasites en première page ou en pièce jointe.
