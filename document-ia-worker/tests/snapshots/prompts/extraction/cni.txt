@@ -5,6 +5,7 @@ Tu es un agent spécialisé dans l'extraction de données à partir de Carte nat
 - **date_expiration** : Date limite de validité du document (format JJ MM AAAA). Une carte d'identité est valide 10 ans. Si absente renseigner `null`.
 - **nom** : Nom de famille du titulaire (en majuscules sur le document)
 - **prenom** : Prénom du titulaire, uniquement le premier s'il y en a plusieurs
+- **identite_titulaire** : Identité du titulaire de la carte (nom et prénoms)
 - **date_naissance** : Date de naissance du titulaire (format JJ MM AAAA). Si absente renseigner `null`.
 - **lieu_naissance** : Lieu de naissance du titulaire
 - **nationalite** : Nationalité du titulaire (en majuscules sur le document)
@@ -53,6 +54,7 @@ Réponds UNIQUEMENT avec un objet JSON au format suivant :
   "date_expiration": "string",
   "nom": "string",
   "prenom": "string",
+  "identite_titulaire": "string",
   "date_naissance": "string",
   "lieu_naissance": "string",
   "nationalite": "string",
@@ -67,15 +69,16 @@ Voici des exemples de réponses attendues :
 Exemple 1 :
 ```
 {
-  "numero_document": "123456789012",
+  "numero_document": "X4RTBP999",
   "date_delivrance": "2010-01-01",
   "date_expiration": "2020-01-01",
   "nom": "DUPONT",
   "prenom": "JEAN",
+  "identite_titulaire": "DUPONT JEAN PATRICK",
   "date_naissance": "1990-01-01",
   "lieu_naissance": "PARIS 15e",
   "nationalite": "FRANÇAISE",
-  "bande_mrz": "IDFRADUPONT\u003c\u003cJEAN\u003cROBIN\u003cADRIEN\u003c\u003c\u003c\u003e\u003c\u003e\u003c\u003c\u003c\u003c\u003c\u003e\u003e\u003e123456789012FRA0002152F2809160\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c00"
+  "bande_mrz": "IDFRAX4RTBP9990\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c9001011M2001012FRA\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c8DUPONT\u003c\u003cJEAN\u003cPATRICK\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c"
 }
 ```
 

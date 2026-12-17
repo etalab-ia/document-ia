@@ -75,6 +75,7 @@ print(schema.get_json_schema_dict())
 
 | Identifiant | Nom | Module |
 |-------------|-----|--------|
+| `attestation_caf_msa` | Attestation CAF ou MSA | `document_ia_schemas.attestation_caf_msa` |
 | `attestation_contrat_energie` | Attestation de contrat d'énergie | `document_ia_schemas.attestation_contrat_energie` |
 | `attestation_demande_logement_social` | Attestation de demande de logement social | `document_ia_schemas.attestation_demande_logement_social` |
 | `attestation_hebergement` | Attestation d'hebergement | `document_ia_schemas.attestation_hebergement` |
