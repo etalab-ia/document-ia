@@ -41,7 +41,6 @@ class VersementPensionModel(BaseModel):
             " sans le reformuler (ex : « Retraite personnelle », « Pension"
             " d'invalidité », « Allocation de solidarité aux personnes âgées »)."
         ),
-        examples=["Retraite personnelle"],
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
     type_pension: Optional[TypePension] = Field(
@@ -52,13 +51,15 @@ class VersementPensionModel(BaseModel):
             " `retraite_complementaire` (ex : Agirc-Arrco, Ircantec) ;"
             " `reversion` (pension ou retraite de réversion, quel que soit le"
             " régime) ;"
-            " `invalidite` (pension d'invalidité) ;"
+            " `invalidite` (pension d'invalidité de l'assurance invalidité) ;"
             " `aspa` (« ASPA », allocation de solidarité aux personnes âgées,"
             " « minimum vieillesse ») ;"
             " `asi` (« ASI », allocation supplémentaire d'invalidité) ;"
-            " `autre` pour toute autre pension ou allocation."
+            " `autre` pour toute autre pension ou allocation. Une rente d'accident du"
+            " travail ou de maladie professionnelle (« rente AT/MP », « rente"
+            " d'incapacité permanente », versée par la CPAM ou la MSA) est classée"
+            " `autre` : ce n'est pas une pension d'invalidité."
         ),
-        examples=[TypePension.RETRAITE_BASE.value],
         json_schema_extra={"metrics": Metric.EQUALITY},
     )
     periode_debut: FuzzyDate = Field(
@@ -87,7 +88,6 @@ class VersementPensionModel(BaseModel):
             " `mensuelle`, `trimestrielle`, `annuelle`, ou `unique` pour un versement"
             " en une seule fois. Si elle n'est pas indiquée, renseigner `null`."
         ),
-        examples=[PeriodiciteVersement.MENSUELLE.value],
         json_schema_extra={"metrics": Metric.EQUALITY},
     )
     montant_brut: Optional[float] = Field(
@@ -97,7 +97,6 @@ class VersementPensionModel(BaseModel):
             " Ne pas convertir le montant dans une autre périodicité. Si absent,"
             " renseigner `null`."
         ),
-        examples=[980.00],
         json_schema_extra={"metrics": Metric.COMPARE_NUMBER},
     )
     montant_net: Optional[float] = Field(
@@ -108,7 +107,6 @@ class VersementPensionModel(BaseModel):
             " imposable. Ne pas calculer ce montant à partir du brut. Si absent,"
             " renseigner `null`."
         ),
-        examples=[910.50],
         json_schema_extra={"metrics": Metric.COMPARE_NUMBER},
     )
 
@@ -121,7 +119,6 @@ class AttestationPensionModel(BaseModel):
             " versés sur une période ; `notification_attribution` s'il notifie"
             " l'attribution, la révision ou le titre d'une pension ; `autre` sinon."
         ),
-        examples=[NatureDocumentPension.ATTESTATION_PAIEMENT.value],
         json_schema_extra={"metrics": Metric.EQUALITY},
     )
     organisme_payeur: Optional[str] = Field(
@@ -131,7 +128,6 @@ class AttestationPensionModel(BaseModel):
             " « Assurance retraite », « Carsat Bretagne », « Agirc-Arrco », « CPAM du"
             " Rhône », « MSA »)."
         ),
-        examples=["Carsat Bretagne"],
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
     beneficiaire: Identity = Field(
@@ -142,7 +138,6 @@ class AttestationPensionModel(BaseModel):
             " réversion, renseigner la personne qui perçoit la pension et non le"
             " conjoint décédé."
         ),
-        examples=["DUPONT Camille"],
         json_schema_extra={
             "metrics": [
                 Metric.TOKEN_SET_EQUALITY,
@@ -156,7 +151,6 @@ class AttestationPensionModel(BaseModel):
             "Adresse postale complète du bénéficiaire, telle qu'elle figure dans le"
             " bloc destinataire. Si absente, renseigner `null`."
         ),
-        examples=["12 RUE DES LILAS 35000 RENNES"],
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
     date_edition: FuzzyDate = Field(
@@ -181,8 +175,10 @@ class AttestationPensionModel(BaseModel):
         default_factory=list,
         description=(
             "Pensions et allocations listées sur le document : une entrée par ligne"
-            " de montant (une même pension présente sur plusieurs mois donne une"
-            " entrée par mois). Ne pas inclure les lignes de total ni les lignes de"
+            " de montant telle qu'imprimée sur le document. Une entrée par mois si le"
+            " document détaille les montants mois par mois ; conserver la période"
+            " globale si le document indique un montant trimestriel ou annuel, sans"
+            " le découper. Ne pas inclure les lignes de total ni les lignes de"
             " prélèvements (CSG, CRDS, impôt à la source)."
         ),
         json_schema_extra={"metrics": Metric.DEEP_EQUALITY},
@@ -260,6 +256,34 @@ class AttestationPensionExtractSchema(BaseDocumentTypeSchema[AttestationPensionM
                     periodicite=PeriodiciteVersement.ANNUELLE,
                     montant_brut=10200.00,
                     montant_net=None,
+                ),
+            ],
+        ),
+        AttestationPensionModel(
+            nature_document=NatureDocumentPension.ATTESTATION_PAIEMENT,
+            organisme_payeur="Agirc-Arrco",
+            beneficiaire="BERNARD Dominique",
+            adresse_beneficiaire="7 AVENUE DES PINS 33000 BORDEAUX",
+            date_edition=date(2026, 2, 3),
+            date_effet=None,
+            versements=[
+                VersementPensionModel(
+                    libelle="Retraite complémentaire",
+                    type_pension=TypePension.RETRAITE_COMPLEMENTAIRE,
+                    periode_debut=date(2025, 1, 1),
+                    periode_fin=date(2025, 12, 31),
+                    periodicite=PeriodiciteVersement.ANNUELLE,
+                    montant_brut=4320.00,
+                    montant_net=3950.40,
+                ),
+                VersementPensionModel(
+                    libelle="Retraite complémentaire de réversion",
+                    type_pension=TypePension.REVERSION,
+                    periode_debut=date(2025, 1, 1),
+                    periode_fin=date(2025, 12, 31),
+                    periodicite=PeriodiciteVersement.ANNUELLE,
+                    montant_brut=1860.00,
+                    montant_net=1700.88,
                 ),
             ],
         ),
