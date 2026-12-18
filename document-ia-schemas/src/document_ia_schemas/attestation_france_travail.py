@@ -32,7 +32,6 @@ class PaiementFranceTravailModel(BaseModel):
             "Libellé de l'allocation tel qu'écrit sur la ligne de paiement, sans le"
             " reformuler (ex : « Allocation d'aide au retour à l'emploi »)."
         ),
-        examples=["Allocation d'aide au retour à l'emploi"],
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
     type_allocation: Optional[TypeAllocationFranceTravail] = Field(
@@ -45,7 +44,6 @@ class PaiementFranceTravailModel(BaseModel):
             " `asp` (« ASP », allocation de sécurisation professionnelle) ;"
             " `autre` pour toute autre allocation ou aide."
         ),
-        examples=[TypeAllocationFranceTravail.ARE.value],
         json_schema_extra={"metrics": Metric.EQUALITY},
     )
     periode_debut: FuzzyDate = Field(
@@ -81,7 +79,6 @@ class PaiementFranceTravailModel(BaseModel):
             "Nombre de jours indemnisés sur la période, tel qu'écrit sur la ligne. Ne"
             " pas le calculer à partir des dates. Si absent, renseigner `null`."
         ),
-        examples=[30],
         json_schema_extra={"metrics": Metric.COMPARE_NUMBER},
     )
     montant_net: Optional[float] = Field(
@@ -91,7 +88,6 @@ class PaiementFranceTravailModel(BaseModel):
             " (mentions « net », « net à payer », « montant versé »). Ne pas renseigner"
             " ici un montant journalier. Si absent, renseigner `null`."
         ),
-        examples=[930.00],
         json_schema_extra={"metrics": Metric.COMPARE_NUMBER},
     )
 
@@ -106,7 +102,6 @@ class AttestationFranceTravailModel(BaseModel):
             " s'il notifie l'ouverture, la reprise ou le rechargement de droits ;"
             " `autre` sinon."
         ),
-        examples=[NatureDocumentFranceTravail.ATTESTATION_PAIEMENT.value],
         json_schema_extra={"metrics": Metric.EQUALITY},
     )
     demandeur_emploi: Identity = Field(
@@ -115,7 +110,6 @@ class AttestationFranceTravailModel(BaseModel):
             "Nom et prénom du demandeur d'emploi, sans civilité, au format NOM en"
             " majuscules suivi du ou des prénom(s)."
         ),
-        examples=["DUPONT Camille"],
         json_schema_extra={
             "metrics": [
                 Metric.TOKEN_SET_EQUALITY,
@@ -130,7 +124,6 @@ class AttestationFranceTravailModel(BaseModel):
             " le bloc destinataire, et non celle de l'agence. Si absente, renseigner"
             " `null`."
         ),
-        examples=["12 RUE DES LILAS 59000 LILLE"],
         json_schema_extra={"metrics": Metric.LEVENSHTEIN_DISTANCE},
     )
     identifiant_france_travail: Optional[str] = Field(
@@ -141,7 +134,6 @@ class AttestationFranceTravailModel(BaseModel):
             " Recopier les caractères sans espaces. Ne jamais renseigner le numéro de"
             " sécurité sociale."
         ),
-        examples=["1234567A"],
         json_schema_extra={"metrics": Metric.EQUALITY},
     )
     date_edition: FuzzyDate = Field(
@@ -174,19 +166,27 @@ class AttestationFranceTravailModel(BaseModel):
         default=None,
         description=(
             "Catégorie d'inscription telle qu'écrite sur le document, sans le mot"
-            " « catégorie » (ex : « 1 »). Si absente, renseigner `null`."
+            " « catégorie » (ex : « A » ou « 1 »). Si absente, renseigner `null`."
         ),
-        examples=["1"],
         json_schema_extra={"metrics": Metric.EQUALITY},
     )
-    allocation_journaliere: Optional[float] = Field(
+    allocation_journaliere_brute: Optional[float] = Field(
         default=None,
         description=(
-            "Montant journalier net de l'allocation, en euros, s'il est indiqué (ex :"
-            " « 31,00 € par jour »). Si seul un montant journalier brut figure,"
-            " renseigner `null`. Si absent, renseigner `null`."
+            "Montant journalier brut de l'allocation, en euros, tel qu'écrit sur le"
+            " document (mentions « brut », « montant brut journalier »). Ne pas le"
+            " calculer à partir du net. Si absent, renseigner `null`."
         ),
-        examples=[31.00],
+        json_schema_extra={"metrics": Metric.COMPARE_NUMBER},
+    )
+    allocation_journaliere_nette: Optional[float] = Field(
+        default=None,
+        description=(
+            "Montant journalier net de l'allocation, en euros, tel qu'écrit sur le"
+            " document (ex : « 31,00 € net par jour »). Ne pas le calculer à partir du"
+            " brut. Si le document indique un montant journalier sans préciser brut ou"
+            " net, le renseigner ici. Si absent, renseigner `null`."
+        ),
         json_schema_extra={"metrics": Metric.COMPARE_NUMBER},
     )
     paiements: list[PaiementFranceTravailModel] = Field(
@@ -231,7 +231,8 @@ class AttestationFranceTravailExtractSchema(
             date_inscription=None,
             date_fin_inscription=None,
             categorie_inscription=None,
-            allocation_journaliere=31.00,
+            allocation_journaliere_brute=None,
+            allocation_journaliere_nette=31.00,
             paiements=[
                 PaiementFranceTravailModel(
                     libelle="Allocation d'aide au retour à l'emploi",
@@ -248,8 +249,8 @@ class AttestationFranceTravailExtractSchema(
                     periode_debut=date(2026, 10, 1),
                     periode_fin=date(2026, 10, 31),
                     date_paiement=date(2026, 11, 3),
-                    nombre_jours=30,
-                    montant_net=930.00,
+                    nombre_jours=31,
+                    montant_net=961.00,
                 ),
             ],
         ),
@@ -262,7 +263,21 @@ class AttestationFranceTravailExtractSchema(
             date_inscription=date(2026, 3, 9),
             date_fin_inscription=None,
             categorie_inscription="1",
-            allocation_journaliere=None,
+            allocation_journaliere_brute=None,
+            allocation_journaliere_nette=None,
+            paiements=[],
+        ),
+        AttestationFranceTravailModel(
+            nature_document=NatureDocumentFranceTravail.NOTIFICATION_DROITS,
+            demandeur_emploi="BERNARD Dominique",
+            adresse_demandeur_emploi="7 AVENUE DES PINS 44000 NANTES",
+            identifiant_france_travail="2468135C",
+            date_edition=date(2026, 7, 8),
+            date_inscription=date(2026, 6, 15),
+            date_fin_inscription=None,
+            categorie_inscription="A",
+            allocation_journaliere_brute=42.50,
+            allocation_journaliere_nette=None,
             paiements=[],
         ),
     ]

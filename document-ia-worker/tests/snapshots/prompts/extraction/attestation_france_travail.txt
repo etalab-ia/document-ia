@@ -7,8 +7,9 @@ Tu es un agent spécialisé dans l'extraction de données à partir de Attestati
 - **date_edition** : Date d'édition du document (format JJ/MM/AAAA), souvent en haut du document ou après « Fait à …, le … » ou « Le ». Ne pas confondre avec les dates d'inscription ou de paiement.
 - **date_inscription** : Date d'inscription sur la liste des demandeurs d'emploi (format JJ/MM/AAAA), souvent après « inscrit(e) depuis le ». Si absente, renseigner `null`.
 - **date_fin_inscription** : Date de fin ou de cessation d'inscription (format JJ/MM/AAAA), si le document en mentionne une. Si absente, renseigner `null`.
-- **categorie_inscription** : Catégorie d'inscription telle qu'écrite sur le document, sans le mot « catégorie » (ex : « 1 »). Si absente, renseigner `null`.
-- **allocation_journaliere** : Montant journalier net de l'allocation, en euros, s'il est indiqué (ex : « 31,00 € par jour »). Si seul un montant journalier brut figure, renseigner `null`. Si absent, renseigner `null`.
+- **categorie_inscription** : Catégorie d'inscription telle qu'écrite sur le document, sans le mot « catégorie » (ex : « A » ou « 1 »). Si absente, renseigner `null`.
+- **allocation_journaliere_brute** : Montant journalier brut de l'allocation, en euros, tel qu'écrit sur le document (mentions « brut », « montant brut journalier »). Ne pas le calculer à partir du net. Si absent, renseigner `null`.
+- **allocation_journaliere_nette** : Montant journalier net de l'allocation, en euros, tel qu'écrit sur le document (ex : « 31,00 € net par jour »). Ne pas le calculer à partir du brut. Si le document indique un montant journalier sans préciser brut ou net, le renseigner ici. Si absent, renseigner `null`.
 - **paiements (Liste)** : Paiements listés sur le document : une entrée par ligne de paiement. Ne pas inclure les lignes de total, ni les retenues et trop-perçus. Liste vide si le document n'indique aucun paiement.
     - **libelle** : Libellé de l'allocation tel qu'écrit sur la ligne de paiement, sans le reformuler (ex : « Allocation d'aide au retour à l'emploi »).
     - **type_allocation** : Catégorie normalisée de l'allocation, déduite du libellé : `are` (« ARE », allocation d'aide au retour à l'emploi) ; `aref` (« AREF », allocation d'aide au retour à l'emploi formation) ; `ass` (« ASS », allocation de solidarité spécifique) ; `asp` (« ASP », allocation de sécurisation professionnelle) ; `autre` pour toute autre allocation ou aide.
@@ -64,7 +65,8 @@ Réponds UNIQUEMENT avec un objet JSON au format suivant :
   "date_inscription": "string",
   "date_fin_inscription": "string",
   "categorie_inscription": "string",
-  "allocation_journaliere": "string",
+  "allocation_journaliere_brute": "string",
+  "allocation_journaliere_nette": "string",
   "paiements": [
     {
       "libelle": "string",
@@ -94,7 +96,8 @@ Exemple 1 :
   "date_inscription": null,
   "date_fin_inscription": null,
   "categorie_inscription": null,
-  "allocation_journaliere": 31.0,
+  "allocation_journaliere_brute": null,
+  "allocation_journaliere_nette": 31.0,
   "paiements": [
     {
       "libelle": "Allocation d\u0027aide au retour à l\u0027emploi",
@@ -111,8 +114,8 @@ Exemple 1 :
       "periode_debut": "2026-10-01",
       "periode_fin": "2026-10-31",
       "date_paiement": "2026-11-03",
-      "nombre_jours": 30,
-      "montant_net": 930.0
+      "nombre_jours": 31,
+      "montant_net": 961.0
     }
   ]
 }
@@ -128,7 +131,24 @@ Exemple 2 :
   "date_inscription": "2026-03-09",
   "date_fin_inscription": null,
   "categorie_inscription": "1",
-  "allocation_journaliere": null,
+  "allocation_journaliere_brute": null,
+  "allocation_journaliere_nette": null,
+  "paiements": []
+}
+```
+Exemple 3 :
+```
+{
+  "nature_document": "notification_droits",
+  "demandeur_emploi": "BERNARD Dominique",
+  "adresse_demandeur_emploi": "7 AVENUE DES PINS 44000 NANTES",
+  "identifiant_france_travail": "2468135C",
+  "date_edition": "2026-07-08",
+  "date_inscription": "2026-06-15",
+  "date_fin_inscription": null,
+  "categorie_inscription": "A",
+  "allocation_journaliere_brute": 42.5,
+  "allocation_journaliere_nette": null,
   "paiements": []
 }
 ```
