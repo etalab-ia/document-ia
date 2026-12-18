@@ -84,6 +84,7 @@ class SupportedDocumentType(str, Enum):
     ATTESTATION_CONTRAT_ENERGIE = "attestation_contrat_energie"
     CV = "cv"
     ATTESTATION_HEBERGEMENT = "attestation_hebergement"
+    ATTESTATION_PENSION = "attestation_pension"
     TAXE_FONCIERE = "taxe_fonciere"
     DEVIS_PAC = "devis_pac"
     CARTE_GRISE = "carte_grise"
