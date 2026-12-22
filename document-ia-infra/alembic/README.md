@@ -70,7 +70,8 @@ Make sure the following environment variables are set (either `POSTGRESQL_URL` o
 - `POSTGRES_DB`
 - `POSTGRES_USER`
 - `POSTGRES_PASSWORD`
-- `POSTGRES_SSL_MODE` (optional SSL mode, e.g. `require`, `prefer`, `allow`)
+- `POSTGRES_SSL_MODE` (optional SSL mode: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`)
+- `POSTGRES_SSL_ROOT_CERT` (optional path to a custom CA PEM file, used with `verify-ca` and `verify-full`)
 
 ## Troubleshooting
 
