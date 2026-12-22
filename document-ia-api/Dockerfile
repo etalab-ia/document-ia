@@ -72,4 +72,4 @@ WORKDIR /app/document-ia-api
 USER 10001:10001
 EXPOSE 8000
 
-CMD ["sh", "-c", "exec gunicorn -w ${WEB_CONCURRENCY:-4} -k uvicorn.workers.UvicornWorker -b 0.0.0.0:${PORT:-8000} main:app --chdir /app/document-ia-api/src/document_ia_api"]
+CMD ["sh", "-c", "exec gunicorn -w ${WEB_CONCURRENCY:-2} -k uvicorn.workers.UvicornWorker --keep-alive 75 --max-requests 2000 --max-requests-jitter 200 -b 0.0.0.0:${PORT:-8000} main:app --chdir /app/document-ia-api/src/document_ia_api"]

@@ -111,7 +111,9 @@ class WorkflowService:
             try:
                 if file is not None:
                     # Validate uploaded file
-                    detected_mime_type = validate_uploaded_file(file)
+                    detected_mime_type = await asyncio.to_thread(
+                        validate_uploaded_file, file
+                    )
 
                     # Read file content
                     file_content = await self._read_file_content(file)

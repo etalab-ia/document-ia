@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 class FileValidator:
     """Service for validating uploaded files."""
 
+    MAGIC_READ_BYTES: int = 8192
+
     # Reverse mapping for validation - built from settings
     EXTENSION_TO_MIME: dict[str, str] = {}
     for mime_type, extensions in file_settings.ALLOWED_MIME_TYPES.items():
@@ -53,12 +55,14 @@ class FileValidator:
                     None,
                 )
 
-            # Read file content for MIME type detection
-            file_content = file.file.read()
-            file.file.seek(0)  # Reset file pointer
+            # Read file header for MIME type detection without loading full file into RAM
+            try:
+                file_header = file.file.read(cls.MAGIC_READ_BYTES)
+            finally:
+                file.file.seek(0)  # Reset file pointer
 
-            # Detect MIME type from content
-            detected_mime = cls._detect_mime_type(file_content)
+            # Detect MIME type from content header
+            detected_mime = cls._detect_mime_type(file_header)
             if not detected_mime:
                 return False, "Could not detect file type from content", None
 
