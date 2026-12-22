@@ -12,15 +12,13 @@ from sqlalchemy.pool import NullPool
 from document_ia_infra.data.data_settings import (
     DatabaseSettings,
     analytics_database_settings,
+    normalize_ssl_mode,
+    validate_ssl_root_cert_path,
 )
 from document_ia_infra.data.data_settings import database_settings as settings
 from document_ia_infra.data.schema_validation import validate_schema_identifier
 
 logger = logging.getLogger(__name__)
-
-_VALID_PSYCOPG2_SSL_MODES = frozenset(
-    {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
-)
 
 
 def build_sync_connect_args(
@@ -33,14 +31,15 @@ def build_sync_connect_args(
     )
     sync_connect_args.pop("ssl", None)
 
-    if db_settings.POSTGRES_SSL_MODE:
-        ssl_mode = db_settings.POSTGRES_SSL_MODE.strip().lower()
-        if ssl_mode not in _VALID_PSYCOPG2_SSL_MODES:
-            raise ValueError(
-                "Invalid POSTGRES_SSL_MODE value. "
-                f"Expected one of: {sorted(_VALID_PSYCOPG2_SSL_MODES)}."
-            )
+    ssl_mode = normalize_ssl_mode(db_settings.POSTGRES_SSL_MODE)
+    if ssl_mode is not None:
         sync_connect_args["sslmode"] = ssl_mode
+
+    if ssl_mode in ("verify-ca", "verify-full") and db_settings.POSTGRES_SSL_ROOT_CERT:
+        normalized_cert = db_settings.POSTGRES_SSL_ROOT_CERT.strip()
+        if normalized_cert:
+            cert_path = validate_ssl_root_cert_path(normalized_cert)
+            sync_connect_args["sslrootcert"] = str(cert_path)
 
     if db_settings.POSTGRES_SCHEMA:
         schema = validate_schema_identifier(db_settings.POSTGRES_SCHEMA)
@@ -75,7 +74,7 @@ class DatabaseManager:
         }
 
         self.ssl_context = db_settings.get_ssl_context()
-        if self.ssl_context:
+        if self.ssl_context is not None:
             self.engine_kwargs["connect_args"] = {"ssl": self.ssl_context}
 
         if db_settings.POSTGRES_SCHEMA:
