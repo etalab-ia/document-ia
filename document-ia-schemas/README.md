@@ -75,17 +75,22 @@ print(schema.get_json_schema_dict())
 
 | Identifiant | Nom | Module |
 |-------------|-----|--------|
+| `attestation_affiliation` | Attestation d'affiliation | `document_ia_schemas.attestation_affiliation` |
 | `attestation_caf_msa` | Attestation CAF ou MSA | `document_ia_schemas.attestation_caf_msa` |
 | `attestation_contrat_energie` | Attestation de contrat d'énergie | `document_ia_schemas.attestation_contrat_energie` |
 | `attestation_demande_logement_social` | Attestation de demande de logement social | `document_ia_schemas.attestation_demande_logement_social` |
+| `attestation_france_travail` | Attestation France Travail | `document_ia_schemas.attestation_france_travail` |
 | `attestation_hebergement` | Attestation d'hebergement | `document_ia_schemas.attestation_hebergement` |
 | `attestation_pension` | Attestation de pension ou de retraite | `document_ia_schemas.attestation_pension` |
 | `avis_imposition` | Avis d'imposition | `document_ia_schemas.avis_imposition` |
 | `bulletin_salaire` | Bulletin de salaire | `document_ia_schemas.bulletin_salaire` |
 | `carte_grise` | Carte grise (Certificat d'immatriculation) | `document_ia_schemas.carte_grise` |
 | `cni` | Carte nationale d'identité | `document_ia_schemas.cni` |
+| `cv` | CV (Expériences et Compétences) | `document_ia_schemas.cv` |
 | `decision_comed` | Décision de la commission de médiation DALO | `document_ia_schemas.decision_comed` |
+| `devis_pac` | Devis PAC | `document_ia_schemas.devis_pac` |
 | `facture_energie` | Facture d'énergie | `document_ia_schemas.facture_energie` |
+| `licence_navigant_fcl` | Licence de membre d'équipage de conduite (EASA Form 141) | `document_ia_schemas.licence_navigant_fcl` |
 | `passeport` | Passeport | `document_ia_schemas.passeport` |
 | `permis_conduire` | Permis de conduire | `document_ia_schemas.permis_conduire` |
 | `quittance_loyer` | Quittance de loyer | `document_ia_schemas.quittance_loyer` |

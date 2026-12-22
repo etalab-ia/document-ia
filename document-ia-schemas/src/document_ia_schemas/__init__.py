@@ -78,6 +78,7 @@ class SupportedDocumentType(str, Enum):
     AVIS_IMPOSITION = "avis_imposition"
     ATTESTATION_AFFILIATION = "attestation_affiliation"
     BULLETIN_SALAIRE = "bulletin_salaire"
+    ATTESTATION_FRANCE_TRAVAIL = "attestation_france_travail"
     VISALE = "visale_certificate"
     QUITTANCE_LOYER = "quittance_loyer"
     FACTURE_ENERGIE = "facture_energie"
