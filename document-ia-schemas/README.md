@@ -80,6 +80,7 @@ print(schema.get_json_schema_dict())
 | `attestation_demande_logement_social` | Attestation de demande de logement social | `document_ia_schemas.attestation_demande_logement_social` |
 | `attestation_france_travail` | Attestation France Travail | `document_ia_schemas.attestation_france_travail` |
 | `attestation_hebergement` | Attestation d'hebergement | `document_ia_schemas.attestation_hebergement` |
+| `attestation_pension` | Attestation de pension ou de retraite | `document_ia_schemas.attestation_pension` |
 | `avis_imposition` | Avis d'imposition | `document_ia_schemas.avis_imposition` |
 | `bulletin_salaire` | Bulletin de salaire | `document_ia_schemas.bulletin_salaire` |
 | `carte_grise` | Carte grise (Certificat d'immatriculation) | `document_ia_schemas.carte_grise` |

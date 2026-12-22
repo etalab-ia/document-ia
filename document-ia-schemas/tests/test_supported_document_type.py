@@ -13,6 +13,7 @@ from document_ia_schemas import SupportedDocumentType
             SupportedDocumentType.ATTESTATION_FRANCE_TRAVAIL,
         ),
         ("attestation_hebergement", SupportedDocumentType.ATTESTATION_HEBERGEMENT),
+        ("attestation_pension", SupportedDocumentType.ATTESTATION_PENSION),
         ("taxe_fonciere", SupportedDocumentType.TAXE_FONCIERE),
         ("attestation_caf_msa", SupportedDocumentType.ATTESTATION_CAF_MSA),
         (
