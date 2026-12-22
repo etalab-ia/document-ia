@@ -142,7 +142,7 @@ class MigrationService:
         label: str,
         schema: str | None = None,
         is_analytics: bool = False,
-        ssl_context: ssl.SSLContext | None = None,
+        ssl_context: ssl.SSLContext | bool | str | None = None,
     ) -> None:
         if schema:
             validate_schema_identifier(schema)

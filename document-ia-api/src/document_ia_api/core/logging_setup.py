@@ -114,6 +114,11 @@ def _get_loggers() -> dict[str, Any]:
             "level": "INFO",
             "propagate": False,
         },
+        "gunicorn.error": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": False,
+        },
         "aggregator": {
             "handlers": [],
             "level": "INFO",
@@ -153,6 +158,7 @@ def _get_loggers() -> dict[str, Any]:
     if logging_settings.LOKI_LOGGING_ENABLED:
         loggers_dict["uvicorn.access"]["handlers"].append("loki")
         loggers_dict["uvicorn.error"]["handlers"].append("loki")
+        loggers_dict["gunicorn.error"]["handlers"].append("loki")
         loggers_dict["aggregator"]["handlers"].append("loki_json")
 
     return loggers_dict

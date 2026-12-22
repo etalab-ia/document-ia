@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
@@ -82,7 +83,9 @@ class WorkflowV2Service:
 
         try:
             if file is not None:
-                detected_mime_type = validate_uploaded_file(file)
+                detected_mime_type = await asyncio.to_thread(
+                    validate_uploaded_file, file
+                )
                 file_content = await self._read_file_content(file)
                 s3_upload_result = await self._upload_file_to_s3(
                     file_content=file_content,

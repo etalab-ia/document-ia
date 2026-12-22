@@ -16,6 +16,8 @@ from document_ia_infra.data.migration_service import (
 )
 from document_ia_infra.data.schema_validation import validate_schema_identifier
 
+from .ssl_test_helpers import write_test_ca_cert
+
 
 def _make_scalar_result(value: object) -> MagicMock:
     result = MagicMock()
@@ -613,3 +615,222 @@ async def test_run_migrations_handles_percent_in_db_url_via_attributes() -> None
     assert "ssl_context" in cfg.attributes
     assert cfg.attributes["ssl_context"] is None
     assert cfg.attributes["is_analytics"] is True
+
+
+async def _execute_infra_alembic_env(
+    cfg: object,
+    *,
+    module_name: str,
+) -> MagicMock:
+    import asyncio
+
+    service = MigrationService()
+    alembic_env_path = service.alembic_script_location / "env.py"
+
+    mock_connection = AsyncMock()
+    mock_connectable = MagicMock()
+    mock_connectable.connect.return_value.__aenter__.return_value = mock_connection
+    mock_connectable.dispose = AsyncMock()
+
+    spec = importlib.util.spec_from_file_location(module_name, alembic_env_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+
+    with (
+        patch("alembic.context.config", cfg, create=True),
+        patch("alembic.context.is_offline_mode", return_value=False, create=True),
+        patch(
+            "sqlalchemy.ext.asyncio.create_async_engine",
+            return_value=mock_connectable,
+        ) as mock_create_async_engine,
+    ):
+        await asyncio.to_thread(spec.loader.exec_module, module)
+
+    mock_connectable.dispose.assert_awaited_once()
+    return mock_create_async_engine
+
+
+@pytest.mark.asyncio
+async def test_auto_migrate_propagates_verify_ca_and_disable_to_alembic_env(
+    tmp_path: Path,
+) -> None:
+    ca_file = write_test_ca_cert(
+        tmp_path / "main-ca.pem", common_name="Document IA Migration Test CA"
+    )
+    service = MigrationService()
+
+    # 1. verify-ca with custom CA -> SSLContext(CERT_REQUIRED, check_hostname=False)
+    verify_ca_settings = DatabaseSettings(
+        POSTGRESQL_URL="postgresql://user:pass@localhost:5432/main",
+        POSTGRES_SSL_MODE="verify-ca",
+        POSTGRES_SSL_ROOT_CERT=str(ca_file),
+    )
+    captured: dict[str, object] = {}
+
+    def capture_upgrade(cfg: object, target: str) -> None:
+        captured["cfg"] = cfg
+
+    mock_manager = MagicMock()
+    mock_manager.async_engine = MagicMock()
+
+    with (
+        patch(
+            "document_ia_infra.data.migration_service.database_settings",
+            verify_ca_settings,
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.database_manager",
+            mock_manager,
+        ),
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            side_effect=[None, None],
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade",
+            side_effect=capture_upgrade,
+        ),
+    ):
+        await service.auto_migrate()
+
+    mock_create_async_engine = await _execute_infra_alembic_env(
+        captured["cfg"], module_name="infra_alembic_env_main_verify_ca"
+    )
+    mock_create_async_engine.assert_called_once()
+    connect_args = mock_create_async_engine.call_args.kwargs["connect_args"]
+    ssl_arg = connect_args["ssl"]
+    assert isinstance(ssl_arg, ssl.SSLContext)
+    assert ssl_arg.verify_mode == ssl.CERT_REQUIRED
+    assert ssl_arg.check_hostname is False
+    assert ssl_arg.cert_store_stats()["x509_ca"] >= 1
+
+    # 2. disable -> connect_args["ssl"] is False
+    disable_settings = DatabaseSettings(
+        POSTGRESQL_URL="postgresql://user:pass@localhost:5432/main",
+        POSTGRES_SSL_MODE="disable",
+    )
+    captured.clear()
+
+    with (
+        patch(
+            "document_ia_infra.data.migration_service.database_settings",
+            disable_settings,
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.database_manager",
+            mock_manager,
+        ),
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            side_effect=[None, None],
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade",
+            side_effect=capture_upgrade,
+        ),
+    ):
+        await service.auto_migrate()
+
+    mock_create_async_engine = await _execute_infra_alembic_env(
+        captured["cfg"], module_name="infra_alembic_env_main_disable"
+    )
+    mock_create_async_engine.assert_called_once()
+    connect_args = mock_create_async_engine.call_args.kwargs["connect_args"]
+    assert connect_args["ssl"] is False
+
+
+@pytest.mark.asyncio
+async def test_auto_migrate_analytics_propagates_verify_ca_and_disable_to_alembic_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from document_ia_infra.data.data_settings import AnalyticsDatabaseSettings
+
+    ca_file = write_test_ca_cert(
+        tmp_path / "analytics-ca.pem", common_name="Document IA Migration Test CA"
+    )
+    service = MigrationService()
+
+    # 1. verify-ca with custom CA
+    monkeypatch.setenv(
+        "ANALYTICS_POSTGRESQL_URL", "postgresql://user:pass@localhost:5432/analytics"
+    )
+    monkeypatch.setenv("ANALYTICS_POSTGRES_SSL_MODE", "verify-ca")
+    monkeypatch.setenv("ANALYTICS_POSTGRES_SSL_ROOT_CERT", str(ca_file))
+    monkeypatch.setenv("ANALYTICS_POSTGRES_SCHEMA", "data_prod")
+    analytics_verify_ca = AnalyticsDatabaseSettings()
+
+    captured: dict[str, object] = {}
+
+    def capture_upgrade(cfg: object, target: str) -> None:
+        captured["cfg"] = cfg
+
+    mock_conn = AsyncMock()
+    mock_conn.execute.return_value = _make_scalar_result(1)
+    mock_engine = MagicMock()
+    mock_engine.begin.return_value.__aenter__.return_value = mock_conn
+    mock_manager = MagicMock()
+    mock_manager.async_engine = mock_engine
+
+    with (
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            side_effect=[None, None],
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade",
+            side_effect=capture_upgrade,
+        ),
+    ):
+        await service.auto_migrate_analytics(
+            db_settings=analytics_verify_ca,
+            db_manager=mock_manager,
+        )
+
+    mock_create_async_engine = await _execute_infra_alembic_env(
+        captured["cfg"], module_name="infra_alembic_env_analytics_verify_ca"
+    )
+    mock_create_async_engine.assert_called_once()
+    connect_args = mock_create_async_engine.call_args.kwargs["connect_args"]
+    assert connect_args["server_settings"] == {"search_path": '"data_prod", public'}
+    ssl_arg = connect_args["ssl"]
+    assert isinstance(ssl_arg, ssl.SSLContext)
+    assert ssl_arg.verify_mode == ssl.CERT_REQUIRED
+    assert ssl_arg.check_hostname is False
+    assert ssl_arg.cert_store_stats()["x509_ca"] >= 1
+
+    # 2. disable -> connect_args["ssl"] is False
+    monkeypatch.setenv("ANALYTICS_POSTGRES_SSL_MODE", "disable")
+    monkeypatch.delenv("ANALYTICS_POSTGRES_SSL_ROOT_CERT", raising=False)
+    analytics_disable = AnalyticsDatabaseSettings()
+    captured.clear()
+
+    with (
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            side_effect=[None, None],
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade",
+            side_effect=capture_upgrade,
+        ),
+    ):
+        await service.auto_migrate_analytics(
+            db_settings=analytics_disable,
+            db_manager=mock_manager,
+        )
+
+    mock_create_async_engine = await _execute_infra_alembic_env(
+        captured["cfg"], module_name="infra_alembic_env_analytics_disable"
+    )
+    mock_create_async_engine.assert_called_once()
+    connect_args = mock_create_async_engine.call_args.kwargs["connect_args"]
+    assert connect_args["server_settings"] == {"search_path": '"data_prod", public'}
+    assert connect_args["ssl"] is False
