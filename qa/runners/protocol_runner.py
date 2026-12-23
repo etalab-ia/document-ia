@@ -1105,11 +1105,13 @@ async def run_protocol_scenarios(
     *,
     max_gateway_attempts: int = DEFAULT_MAX_GATEWAY_ATTEMPTS,
     retry_delay_scale: float = 1.0,
+    show_progress: bool = True,
 ) -> list[ScenarioResult]:
     """Run selected protocol scenarios sequentially to avoid cross-test rate-limit interference."""
     results: list[ScenarioResult] = []
     original_request = client.request
     had_instance_request = "request" in client.__dict__
+    total = len(specs)
 
     async def _request_with_gateway_retry(
         *args: Any,
@@ -1123,21 +1125,27 @@ async def run_protocol_scenarios(
 
     client.__dict__["request"] = _request_with_gateway_retry
     try:
-        for spec in specs:
+        for idx, spec in enumerate(specs, start=1):
+            if show_progress:
+                print(f"[RUN] [P {idx}/{total}] {spec.id} ...", flush=True)
             if (
                 client.env_config.profile == "baseline"
                 and spec.min_profile == "develop"
             ):
-                results.append(
-                    ScenarioResult(
-                        id=spec.id,
-                        description=spec.description,
-                        kind="protocol",
-                        tags=list(spec.tags),
-                        status="SKIPPED",
-                        message="Skipped on baseline profile (requires min_profile=develop).",
-                    )
+                res = ScenarioResult(
+                    id=spec.id,
+                    description=spec.description,
+                    kind="protocol",
+                    tags=list(spec.tags),
+                    status="SKIPPED",
+                    message="Skipped on baseline profile (requires min_profile=develop).",
                 )
+                results.append(res)
+                if show_progress:
+                    print(
+                        f"[SKIP] [P {idx}/{total}] {spec.id} ({res.duration_ms:.0f} ms)",
+                        flush=True,
+                    )
                 continue
             start = time.perf_counter()
             try:
@@ -1159,6 +1167,12 @@ async def run_protocol_scenarios(
                     override_message=f"Unexpected error: {type(exc).__name__}: {exc}",
                 )
             results.append(res)
+            if show_progress:
+                status_label = "SKIP" if res.status == "SKIPPED" else res.status
+                print(
+                    f"[{status_label}] [P {idx}/{total}] {spec.id} ({res.duration_ms:.0f} ms)",
+                    flush=True,
+                )
     finally:
         if had_instance_request:
             client.__dict__["request"] = original_request

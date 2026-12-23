@@ -22,6 +22,7 @@ Cet outil Python permet de jouer des campagnes de QA reproductibles **par enviro
 - [7. Catalogue des tests intégrés & Fixtures synthétiques](#7-catalogue-des-tests-intégrés--fixtures-synthétiques)
 - [8. Montée en charge & Simulation de pannes (Chaos)](#8-montée-en-charge--simulation-de-pannes-chaos)
 - [9. Codes de sortie, Sécurité PII & Dépannage](#9-codes-de-sortie-sécurité-pii--dépannage)
+- [10. Interface web locale (Streamlit)](#10-interface-web-locale-streamlit)
 
 ---
 
@@ -481,3 +482,18 @@ uv run ruff check qa
 uv run ruff format --check qa
 uv run pyright qa
 ```
+
+---
+
+## 10. Interface web locale (Streamlit)
+
+Une interface web locale (non hébergée, dédiée au poste développeur) permet de piloter graphiquement `qa run`, `qa load`, d'inspecter les rapports JSON dans `qa/reports/` et de comparer 2 `RunReport` ou 2 `LoadReport` (par exemple `staging` Scalingo vs `staging-scw` Scaleway).
+
+```bash
+uv run streamlit run qa/ui/app.py
+```
+
+- **Barre latérale** : sélection de l'environnement (`local`, `sandbox`, `staging`, `staging-scw`, `prod`), résumé masqué de la configuration (aucune clé API affichée en clair), garde-fou `--allow-prod` et choix du dossier `fixtures_dir`.
+- **Onglet Scénarios (`qa run`)** : découverte des scénarios YAML et protocoles, filtres par tags / IDs, streaming des logs en temps réel et tableau de résultats.
+- **Onglet Test de charge (`qa load`)** : sélection rapide des documents locaux (`qa/data/`) et synthétiques, paramètres de charge, streaming des logs, KPIs (`p50`/`p95`/`p99`, `zero-drop`, `429`/`503`/`500`) et graphique des latences par requête.
+- **Onglet Rapports & Comparaison** : inspection de tout rapport `qa/reports/*.json` et comparaison côte à côte de 2 `RunReport` ou 2 `LoadReport` avec deltas (ms et %).

@@ -466,6 +466,7 @@ async def run_scenarios(
     concurrency: int = 2,
     max_submit_attempts: int = DEFAULT_MAX_SUBMIT_ATTEMPTS,
     retry_delay_scale: float = 1.0,
+    show_progress: bool = True,
 ) -> list[ScenarioResult]:
     """Execute a list of declarative scenarios with bounded concurrency."""
     if len(scenarios) > 1 and concurrency > 1:
@@ -475,10 +476,13 @@ async def run_scenarios(
             pass
 
     semaphore = asyncio.Semaphore(max(1, concurrency))
+    total = len(scenarios)
 
-    async def _bounded(sc: ScenarioDefinition) -> ScenarioResult:
+    async def _bounded(idx: int, sc: ScenarioDefinition) -> ScenarioResult:
         async with semaphore:
-            return await run_scenario(
+            if show_progress:
+                print(f"[RUN] [{idx}/{total}] {sc.id} ...", flush=True)
+            res = await run_scenario(
                 client,
                 sc,
                 fixtures_dir=fixtures_dir,
@@ -486,6 +490,13 @@ async def run_scenarios(
                 max_submit_attempts=max_submit_attempts,
                 retry_delay_scale=retry_delay_scale,
             )
+            if show_progress:
+                status_label = "SKIP" if res.status == "SKIPPED" else res.status
+                print(
+                    f"[{status_label}] [{idx}/{total}] {sc.id} ({res.duration_ms:.0f} ms)",
+                    flush=True,
+                )
+            return res
 
-    tasks = [_bounded(sc) for sc in scenarios]
+    tasks = [_bounded(idx, sc) for idx, sc in enumerate(scenarios, start=1)]
     return list(await asyncio.gather(*tasks))

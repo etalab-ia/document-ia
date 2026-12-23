@@ -425,6 +425,12 @@ async def _cmd_run_async(args: argparse.Namespace) -> int:
 
     started_at = utc_now_iso()
     t0 = time.perf_counter()
+    print(
+        f"[QA] Running {len(selected_scenarios)} scenario(s) and "
+        f"{len(selected_protocols)} protocol(s) against "
+        f"{env_config.name} ({env_config.base_url})...",
+        flush=True,
+    )
 
     async with DocumentIAClient(
         env_config, concurrency=max(args.concurrency, 4)

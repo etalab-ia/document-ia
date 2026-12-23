@@ -185,7 +185,7 @@ def _lookup_env_var(
     """Resolve QA_<ENV>_<SUFFIX> checking canonical env first, then aliases."""
     candidates = [canonical_env, *aliases]
     for candidate in candidates:
-        var_name = f"QA_{candidate.upper()}_{suffix}"
+        var_name = f"QA_{candidate.upper().replace('-', '_')}_{suffix}"
         val = env_map.get(var_name)
         if val is not None and val.strip() != "":
             return val.strip()
