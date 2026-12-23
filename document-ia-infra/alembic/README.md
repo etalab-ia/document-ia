@@ -16,6 +16,29 @@ The Alembic configuration is set up to work with our existing database setup:
 
 ## Usage
 
+### Running Migrations via CLI (Recommended)
+
+Use the dedicated migration CLI to apply pending migrations on the main operational database (recommended for Kubernetes `initContainer`s, CI pipelines, and local development):
+
+```bash
+uv run --directory document-ia-api python -m document_ia_infra.data.migrate
+```
+
+`--directory document-ia-api` (or running inside the `document-ia-api` container image) is required so that the initial seed migration (`4f4ecb83db27`) can import `document_ia_api`.
+
+#### Distributed Locking (`pg_advisory_lock`)
+
+`MigrationService` serializes concurrent Alembic upgrades using a session-level PostgreSQL advisory lock (`SELECT pg_advisory_lock(:lock_key)` / `SELECT pg_advisory_unlock(:lock_key)`) on a dedicated `AUTOCOMMIT` connection, preventing `idle in transaction` timeouts and DDL race conditions when multiple replicas or `initContainer`s start concurrently:
+
+- **Deterministic lock keys**: Signed 64-bit integers derived via SHA-256 and scoped per database and schema (`main:<schema>` vs. `analytics:<schema>`).
+- **Timeouts**: `120s` lock acquisition timeout and `300s` upgrade timeout.
+- **Safe release**: On acquisition timeout/cancellation or explicit unlock failure, the underlying pooled connection is invalidated (`invalidate()`) so PostgreSQL closes the session and releases the lock immediately.
+
+#### Startup Behavior (`AUTO_MIGRATE`)
+
+- `AUTO_MIGRATE=true` (default): `document-ia-api` runs `migration_service.auto_migrate()` during FastAPI lifespan startup for the main database.
+- `AUTO_MIGRATE=false`: `document-ia-api` skips in-process migrations at startup. This is the recommended configuration for multi-replica Kubernetes deployments where migrations are delegated to an `initContainer` running `python -m document_ia_infra.data.migrate`.
+
 ### Using Alembic Directly
 
 You can also use Alembic commands directly:
@@ -49,7 +72,7 @@ uv run alembic -c ../document-ia-infra/alembic.ini upgrade head --sql > migratio
 1. **Make model changes**: Update your SQLAlchemy models in `document-ia-infra/src/document_ia_infra/data/`
 2. **Generate migration**: Run `uv run alembic -c ../document-ia-infra/alembic.ini revision --autogenerate -m "Description"` (from `document-ia-api/`)
 3. **Review migration**: Check the generated migration file in `versions/`
-4. **Apply migration**: Run `uv run alembic -c ../document-ia-infra/alembic.ini upgrade head` (from `document-ia-api/`)
+4. **Apply migration**: Run `uv run --directory document-ia-api python -m document_ia_infra.data.migrate` (or `uv run alembic -c ../document-ia-infra/alembic.ini upgrade head` from `document-ia-api/`)
 5. **Commit changes**: Commit both model changes and migration files
 
 ## Important Notes
@@ -72,6 +95,7 @@ Make sure the following environment variables are set (either `POSTGRESQL_URL` o
 - `POSTGRES_PASSWORD`
 - `POSTGRES_SSL_MODE` (optional SSL mode: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`)
 - `POSTGRES_SSL_ROOT_CERT` (optional path to a custom CA PEM file, used with `verify-ca` and `verify-full`)
+- `AUTO_MIGRATE` (optional boolean, default `true`; set to `false` on `document-ia-api` when migrations are run by an `initContainer` via `python -m document_ia_infra.data.migrate`)
 
 ## Troubleshooting
 

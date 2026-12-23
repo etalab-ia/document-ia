@@ -2,7 +2,11 @@
 
 Intended for Kubernetes initContainers, CI pipelines, and local development:
 
-    python -m document_ia_infra.data.migrate
+    uv run --directory document-ia-api python -m document_ia_infra.data.migrate
+
+Must be executed in an environment where ``document_ia_api`` is installed
+(e.g. the ``document-ia-api`` container image or ``uv run --directory document-ia-api``)
+so the initial seed migration ``4f4ecb83db27`` can import ``document_ia_api``.
 """
 
 import asyncio

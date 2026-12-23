@@ -117,6 +117,8 @@ Use the dedicated migration CLI (recommended for CI, local runs, and Kubernetes 
 uv run --directory document-ia-api python -m document_ia_infra.data.migrate
 ```
 
+`--directory document-ia-api` (or running inside the `document-ia-api` container image) is required so that the initial seed migration (`4f4ecb83db27`) can import `document_ia_api`.
+
 Raw Alembic commands remain available for development:
 
 ```bash

@@ -182,7 +182,10 @@ class MigrationService:
             lock_key,
         )
 
-        async with engine.connect() as lock_conn:
+        async with engine.connect() as raw_conn:
+            # Use AUTOCOMMIT so the dedicated lock connection stays `idle` rather
+            # than `idle in transaction` while `command.upgrade()` runs (up to 300s).
+            lock_conn = await raw_conn.execution_options(isolation_level="AUTOCOMMIT")
             lock_acquired = False
             try:
                 try:
@@ -193,15 +196,29 @@ class MigrationService:
                         ),
                         timeout=lock_timeout_seconds,
                     )
-                except TimeoutError:
-                    logger.error(
-                        "Timed out after %.1fs acquiring PostgreSQL advisory lock "
-                        "for Alembic migrations %s (scope=%s, key=%d)",
-                        lock_timeout_seconds,
-                        label,
-                        scope,
-                        lock_key,
-                    )
+                except BaseException as exc:
+                    if isinstance(exc, TimeoutError):
+                        logger.error(
+                            "Timed out after %.1fs acquiring PostgreSQL advisory lock "
+                            "for Alembic migrations %s (scope=%s, key=%d)",
+                            lock_timeout_seconds,
+                            label,
+                            scope,
+                            lock_key,
+                        )
+                    # Physically close the pooled connection so a lock acquired right
+                    # before timeout/cancellation cannot remain held in the pool.
+                    try:
+                        await lock_conn.invalidate()
+                    except Exception:
+                        logger.warning(
+                            "Failed to invalidate lock connection after acquisition failure "
+                            "for Alembic migrations %s (scope=%s, key=%d).",
+                            label,
+                            scope,
+                            lock_key,
+                            exc_info=True,
+                        )
                     raise
 
                 lock_acquired = True
@@ -275,12 +292,45 @@ class MigrationService:
                         logger.warning(
                             "Failed to explicitly release PostgreSQL advisory lock "
                             "for Alembic migrations %s (scope=%s, key=%d); "
-                            "closing the session connection will release it automatically.",
+                            "invalidating connection to force session close and lock release.",
                             label,
                             scope,
                             lock_key,
                             exc_info=True,
                         )
+                        try:
+                            await lock_conn.invalidate()
+                        except Exception:
+                            logger.warning(
+                                "Failed to invalidate lock connection for Alembic migrations "
+                                "%s (scope=%s, key=%d).",
+                                label,
+                                scope,
+                                lock_key,
+                                exc_info=True,
+                            )
+                    except BaseException:
+                        logger.warning(
+                            "Interrupted while releasing PostgreSQL advisory lock "
+                            "for Alembic migrations %s (scope=%s, key=%d); "
+                            "invalidating connection to force session close and lock release.",
+                            label,
+                            scope,
+                            lock_key,
+                            exc_info=True,
+                        )
+                        try:
+                            await lock_conn.invalidate()
+                        except Exception:
+                            logger.warning(
+                                "Failed to invalidate lock connection for Alembic migrations "
+                                "%s (scope=%s, key=%d).",
+                                label,
+                                scope,
+                                lock_key,
+                                exc_info=True,
+                            )
+                        raise
 
     async def auto_migrate(self) -> None:
         await self._run_migrations(

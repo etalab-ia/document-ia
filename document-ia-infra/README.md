@@ -263,7 +263,7 @@ Object-storage retention remains outside this Redis policy.
 
 ## Database Migrations (Alembic)
 
-`document-ia-infra` hosts the shared Alembic configuration (`alembic.ini`, `alembic/`) and `MigrationService` (`document_ia_infra.data.migration_service`), bundled into the wheel for non-editable deployments (`UV_NO_EDITABLE=1`):
+`document-ia-infra` hosts the shared Alembic configuration (`alembic.ini`, `alembic/`), `MigrationService` (`document_ia_infra.data.migration_service` — serializing concurrent upgrades with PostgreSQL `pg_advisory_lock`), and the standalone migration CLI (`python -m document_ia_infra.data.migrate`), bundled into the wheel for non-editable deployments (`UV_NO_EDITABLE=1`):
 
 - [Alembic Migrations README](./alembic/README.md) — CLI usage, workflow, environment variables, and troubleshooting.
 - [Analytics Migration and Replication](../docs/ANALYTICS_MIGRATION_AND_REPLICATION.md) — ownership of main vs. analytics migrations, PostgreSQL 16 least-privilege behavior, and rollout checklist.

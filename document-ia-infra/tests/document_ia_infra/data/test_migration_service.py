@@ -30,9 +30,12 @@ def _make_scalar_result(value: object) -> MagicMock:
 
 
 def _make_mock_engine_with_lock_conn() -> tuple[MagicMock, AsyncMock]:
+    raw_conn = AsyncMock()
     mock_lock_conn = AsyncMock()
+    mock_lock_conn.invalidate = AsyncMock()
+    raw_conn.execution_options = AsyncMock(return_value=mock_lock_conn)
     mock_engine = MagicMock()
-    mock_engine.connect.return_value.__aenter__.return_value = mock_lock_conn
+    mock_engine.connect.return_value.__aenter__.return_value = raw_conn
     return mock_engine, mock_lock_conn
 
 
@@ -992,6 +995,124 @@ async def test_run_migrations_lock_acquisition_timeout() -> None:
     # Only the lock attempt was executed; unlock must not be called when lock was never acquired
     assert mock_lock_conn.execute.await_count == 1
     assert "pg_advisory_lock" in str(mock_lock_conn.execute.call_args[0][0])
+    # Connection must be invalidated to avoid returning a locked session to the pool
+    mock_lock_conn.invalidate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_uses_autocommit_for_advisory_lock_connection() -> None:
+    service = MigrationService()
+    events: list[str] = []
+
+    raw_conn = AsyncMock()
+    mock_lock_conn = AsyncMock()
+    mock_lock_conn.invalidate = AsyncMock()
+
+    async def fake_execution_options(**kwargs: Any) -> AsyncMock:
+        events.append(f"execution_options:{kwargs.get('isolation_level')}")
+        return mock_lock_conn
+
+    async def fake_execute(statement: Any, params: dict[str, Any]) -> None:
+        sql_str = str(statement)
+        if "pg_advisory_lock" in sql_str:
+            events.append("lock")
+        elif "pg_advisory_unlock" in sql_str:
+            events.append("unlock")
+
+    raw_conn.execution_options = AsyncMock(side_effect=fake_execution_options)
+    mock_lock_conn.execute.side_effect = fake_execute
+
+    mock_engine = MagicMock()
+    mock_engine.connect.return_value.__aenter__.return_value = raw_conn
+
+    with (
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            side_effect=["rev_1", "rev_1"],
+        ),
+        patch("document_ia_infra.data.migration_service.command.upgrade"),
+    ):
+        await service._run_migrations(
+            db_url="postgresql+asyncpg://user:pass@localhost:5432/main",
+            engine=mock_engine,
+            label="(base applicative)",
+            is_analytics=False,
+        )
+
+    raw_conn.execution_options.assert_awaited_once_with(isolation_level="AUTOCOMMIT")
+    assert events == ["execution_options:AUTOCOMMIT", "lock", "unlock"]
+    mock_lock_conn.invalidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_invalidates_connection_when_unlock_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service = MigrationService()
+
+    # 1. Upgrade succeeds, unlock fails -> warning logged, connection invalidated, no exception raised
+    mock_engine, mock_lock_conn = _make_mock_engine_with_lock_conn()
+
+    async def fail_on_unlock(statement: Any, params: dict[str, Any]) -> None:
+        if "pg_advisory_unlock" in str(statement):
+            raise RuntimeError("connection dropped during unlock")
+
+    mock_lock_conn.execute.side_effect = fail_on_unlock
+
+    with (
+        caplog.at_level("WARNING"),
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            side_effect=["rev_1", "rev_1"],
+        ),
+        patch("document_ia_infra.data.migration_service.command.upgrade"),
+    ):
+        await service._run_migrations(
+            db_url="postgresql+asyncpg://user:pass@localhost:5432/main",
+            engine=mock_engine,
+            label="(base applicative)",
+            is_analytics=False,
+        )
+
+    mock_lock_conn.invalidate.assert_awaited_once()
+    assert any(
+        "invalidating connection" in record.getMessage() for record in caplog.records
+    )
+
+    # 2. Upgrade raises AND unlock fails -> original upgrade exception is preserved
+    caplog.clear()
+    mock_engine_2, mock_lock_conn_2 = _make_mock_engine_with_lock_conn()
+    mock_lock_conn_2.execute.side_effect = fail_on_unlock
+
+    with (
+        caplog.at_level("WARNING"),
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            return_value="rev_1",
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade",
+            side_effect=ValueError("alembic upgrade failed"),
+        ),
+    ):
+        with pytest.raises(ValueError, match="alembic upgrade failed"):
+            await service._run_migrations(
+                db_url="postgresql+asyncpg://user:pass@localhost:5432/main",
+                engine=mock_engine_2,
+                label="(base applicative)",
+                is_analytics=False,
+            )
+
+    mock_lock_conn_2.invalidate.assert_awaited_once()
+    assert any(
+        "invalidating connection" in record.getMessage() for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio
