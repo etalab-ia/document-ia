@@ -1,17 +1,21 @@
+import asyncio
 import importlib.util
 import ssl
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
+from document_ia_infra.data import migrate as migrate_cli
 from document_ia_infra.data.data_settings import DatabaseSettings
 from document_ia_infra.data.database import DatabaseManager
 from document_ia_infra.data.migration_service import (
     MigrationService,
+    _advisory_lock_key,
     _find_project_root,
 )
 from document_ia_infra.data.schema_validation import validate_schema_identifier
@@ -23,6 +27,16 @@ def _make_scalar_result(value: object) -> MagicMock:
     result = MagicMock()
     result.scalar_one_or_none.return_value = value
     return result
+
+
+def _make_mock_engine_with_lock_conn() -> tuple[MagicMock, AsyncMock]:
+    raw_conn = AsyncMock()
+    mock_lock_conn = AsyncMock()
+    mock_lock_conn.invalidate = AsyncMock()
+    raw_conn.execution_options = AsyncMock(return_value=mock_lock_conn)
+    mock_engine = MagicMock()
+    mock_engine.connect.return_value.__aenter__.return_value = raw_conn
+    return mock_engine, mock_lock_conn
 
 
 @pytest.mark.asyncio
@@ -581,13 +595,13 @@ def test_validate_schema_identifier_rejects_trailing_newline_and_length_over_63(
 async def test_run_migrations_handles_percent_in_db_url_via_attributes() -> None:
     service = MigrationService()
     percent_url = "postgresql+asyncpg://user:p%25ss%word@localhost:5432/db"
-    captured_cfg = {}
+    captured_cfg: dict[str, Any] = {}
 
-    def fake_upgrade(cfg, target):
+    def fake_upgrade(cfg: Any, target: str) -> None:
         captured_cfg["cfg"] = cfg
         captured_cfg["target"] = target
 
-    mock_engine = MagicMock()
+    mock_engine, _ = _make_mock_engine_with_lock_conn()
     with (
         patch.object(
             service,
@@ -622,8 +636,6 @@ async def _execute_infra_alembic_env(
     *,
     module_name: str,
 ) -> MagicMock:
-    import asyncio
-
     service = MigrationService()
     alembic_env_path = service.alembic_script_location / "env.py"
 
@@ -670,8 +682,9 @@ async def test_auto_migrate_propagates_verify_ca_and_disable_to_alembic_env(
     def capture_upgrade(cfg: object, target: str) -> None:
         captured["cfg"] = cfg
 
+    mock_engine, _ = _make_mock_engine_with_lock_conn()
     mock_manager = MagicMock()
-    mock_manager.async_engine = MagicMock()
+    mock_manager.async_engine = mock_engine
 
     with (
         patch(
@@ -770,7 +783,7 @@ async def test_auto_migrate_analytics_propagates_verify_ca_and_disable_to_alembi
 
     mock_conn = AsyncMock()
     mock_conn.execute.return_value = _make_scalar_result(1)
-    mock_engine = MagicMock()
+    mock_engine, _ = _make_mock_engine_with_lock_conn()
     mock_engine.begin.return_value.__aenter__.return_value = mock_conn
     mock_manager = MagicMock()
     mock_manager.async_engine = mock_engine
@@ -834,3 +847,337 @@ async def test_auto_migrate_analytics_propagates_verify_ca_and_disable_to_alembi
     connect_args = mock_create_async_engine.call_args.kwargs["connect_args"]
     assert connect_args["server_settings"] == {"search_path": '"data_prod", public'}
     assert connect_args["ssl"] is False
+
+
+def test_advisory_lock_key_deterministic_signed_int64_and_distinct() -> None:
+    scopes = [
+        "main:public",
+        "main:custom_schema",
+        "analytics:public",
+        "analytics:data_prod",
+        "analytics:data_staging",
+    ]
+    min_int64 = -(2**63)
+    max_int64 = 2**63 - 1
+
+    keys = [_advisory_lock_key(scope) for scope in scopes]
+    for scope, key in zip(scopes, keys, strict=True):
+        assert isinstance(key, int)
+        assert min_int64 <= key <= max_int64
+        # Deterministic across repeated calls
+        assert _advisory_lock_key(scope) == key
+
+    # All scopes produce distinct keys
+    assert len(set(keys)) == len(scopes)
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_acquires_and_releases_advisory_lock_in_order() -> None:
+    service = MigrationService()
+    events: list[tuple[str, Any]] = []
+    expected_key = _advisory_lock_key("analytics:data_prod")
+
+    async def fake_execute(statement: Any, params: dict[str, Any]) -> None:
+        sql_str = str(statement)
+        if "pg_advisory_lock" in sql_str:
+            events.append(("lock", params["lock_key"]))
+        elif "pg_advisory_unlock" in sql_str:
+            events.append(("unlock", params["lock_key"]))
+
+    mock_engine, mock_lock_conn = _make_mock_engine_with_lock_conn()
+    mock_lock_conn.execute.side_effect = fake_execute
+
+    rev_calls = 0
+
+    async def fake_get_db_revision(
+        engine: Any, schema: str | None = None
+    ) -> str | None:
+        nonlocal rev_calls
+        rev_calls += 1
+        events.append((f"get_rev_{rev_calls}", schema))
+        return "rev_1"
+
+    def fake_upgrade(cfg: Any, target: str) -> None:
+        events.append(("upgrade", target))
+
+    with (
+        patch.object(service, "_get_db_revision", side_effect=fake_get_db_revision),
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade",
+            side_effect=fake_upgrade,
+        ),
+    ):
+        await service._run_migrations(
+            db_url="postgresql+asyncpg://user:pass@localhost:5432/analytics",
+            engine=mock_engine,
+            label="(base analytics, schema: data_prod)",
+            schema="data_prod",
+            is_analytics=True,
+        )
+
+    assert events == [
+        ("lock", expected_key),
+        ("get_rev_1", "data_prod"),
+        ("upgrade", "head"),
+        ("get_rev_2", "data_prod"),
+        ("unlock", expected_key),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_releases_advisory_lock_when_upgrade_raises() -> None:
+    service = MigrationService()
+    expected_key = _advisory_lock_key("main:public")
+    executed_sql: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_execute(statement: Any, params: dict[str, Any]) -> None:
+        executed_sql.append((str(statement), params))
+
+    mock_engine, mock_lock_conn = _make_mock_engine_with_lock_conn()
+    mock_lock_conn.execute.side_effect = fake_execute
+
+    with (
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            return_value="rev_before",
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade",
+            side_effect=RuntimeError("migration failed"),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="migration failed"):
+            await service._run_migrations(
+                db_url="postgresql+asyncpg://user:pass@localhost:5432/main",
+                engine=mock_engine,
+                label="(base applicative)",
+                is_analytics=False,
+            )
+
+    assert len(executed_sql) == 2
+    assert "pg_advisory_lock" in executed_sql[0][0]
+    assert executed_sql[0][1] == {"lock_key": expected_key}
+    assert "pg_advisory_unlock" in executed_sql[1][0]
+    assert executed_sql[1][1] == {"lock_key": expected_key}
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_lock_acquisition_timeout() -> None:
+    service = MigrationService()
+    mock_engine, mock_lock_conn = _make_mock_engine_with_lock_conn()
+
+    async def slow_lock(statement: Any, params: dict[str, Any]) -> None:
+        await asyncio.sleep(0.5)
+
+    mock_lock_conn.execute.side_effect = slow_lock
+
+    with (
+        patch.object(
+            service, "_get_db_revision", new_callable=AsyncMock
+        ) as mock_get_rev,
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade"
+        ) as mock_upgrade,
+    ):
+        with pytest.raises(TimeoutError):
+            await service._run_migrations(
+                db_url="postgresql+asyncpg://user:pass@localhost:5432/main",
+                engine=mock_engine,
+                label="(base applicative)",
+                is_analytics=False,
+                lock_timeout_seconds=0.05,
+            )
+
+    mock_get_rev.assert_not_awaited()
+    mock_upgrade.assert_not_called()
+    # Only the lock attempt was executed; unlock must not be called when lock was never acquired
+    assert mock_lock_conn.execute.await_count == 1
+    assert "pg_advisory_lock" in str(mock_lock_conn.execute.call_args[0][0])
+    # Connection must be invalidated to avoid returning a locked session to the pool
+    mock_lock_conn.invalidate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_uses_autocommit_for_advisory_lock_connection() -> None:
+    service = MigrationService()
+    events: list[str] = []
+
+    raw_conn = AsyncMock()
+    mock_lock_conn = AsyncMock()
+    mock_lock_conn.invalidate = AsyncMock()
+
+    async def fake_execution_options(**kwargs: Any) -> AsyncMock:
+        events.append(f"execution_options:{kwargs.get('isolation_level')}")
+        return mock_lock_conn
+
+    async def fake_execute(statement: Any, params: dict[str, Any]) -> None:
+        sql_str = str(statement)
+        if "pg_advisory_lock" in sql_str:
+            events.append("lock")
+        elif "pg_advisory_unlock" in sql_str:
+            events.append("unlock")
+
+    raw_conn.execution_options = AsyncMock(side_effect=fake_execution_options)
+    mock_lock_conn.execute.side_effect = fake_execute
+
+    mock_engine = MagicMock()
+    mock_engine.connect.return_value.__aenter__.return_value = raw_conn
+
+    with (
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            side_effect=["rev_1", "rev_1"],
+        ),
+        patch("document_ia_infra.data.migration_service.command.upgrade"),
+    ):
+        await service._run_migrations(
+            db_url="postgresql+asyncpg://user:pass@localhost:5432/main",
+            engine=mock_engine,
+            label="(base applicative)",
+            is_analytics=False,
+        )
+
+    raw_conn.execution_options.assert_awaited_once_with(isolation_level="AUTOCOMMIT")
+    assert events == ["execution_options:AUTOCOMMIT", "lock", "unlock"]
+    mock_lock_conn.invalidate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_run_migrations_invalidates_connection_when_unlock_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    service = MigrationService()
+
+    # 1. Upgrade succeeds, unlock fails -> warning logged, connection invalidated, no exception raised
+    mock_engine, mock_lock_conn = _make_mock_engine_with_lock_conn()
+
+    async def fail_on_unlock(statement: Any, params: dict[str, Any]) -> None:
+        if "pg_advisory_unlock" in str(statement):
+            raise RuntimeError("connection dropped during unlock")
+
+    mock_lock_conn.execute.side_effect = fail_on_unlock
+
+    with (
+        caplog.at_level("WARNING"),
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            side_effect=["rev_1", "rev_1"],
+        ),
+        patch("document_ia_infra.data.migration_service.command.upgrade"),
+    ):
+        await service._run_migrations(
+            db_url="postgresql+asyncpg://user:pass@localhost:5432/main",
+            engine=mock_engine,
+            label="(base applicative)",
+            is_analytics=False,
+        )
+
+    mock_lock_conn.invalidate.assert_awaited_once()
+    assert any(
+        "invalidating connection" in record.getMessage() for record in caplog.records
+    )
+
+    # 2. Upgrade raises AND unlock fails -> original upgrade exception is preserved
+    caplog.clear()
+    mock_engine_2, mock_lock_conn_2 = _make_mock_engine_with_lock_conn()
+    mock_lock_conn_2.execute.side_effect = fail_on_unlock
+
+    with (
+        caplog.at_level("WARNING"),
+        patch.object(
+            service,
+            "_get_db_revision",
+            new_callable=AsyncMock,
+            return_value="rev_1",
+        ),
+        patch(
+            "document_ia_infra.data.migration_service.command.upgrade",
+            side_effect=ValueError("alembic upgrade failed"),
+        ),
+    ):
+        with pytest.raises(ValueError, match="alembic upgrade failed"):
+            await service._run_migrations(
+                db_url="postgresql+asyncpg://user:pass@localhost:5432/main",
+                engine=mock_engine_2,
+                label="(base applicative)",
+                is_analytics=False,
+            )
+
+    mock_lock_conn_2.invalidate.assert_awaited_once()
+    assert any(
+        "invalidating connection" in record.getMessage() for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_migrate_cli_run_main_migrations_success_and_failure() -> None:
+    # 1. Success path
+    with (
+        patch(
+            "document_ia_infra.data.migrate.migration_service.auto_migrate",
+            new_callable=AsyncMock,
+        ) as mock_auto_migrate,
+        patch(
+            "document_ia_infra.data.migrate.database_manager.dispose_async",
+            new_callable=AsyncMock,
+        ) as mock_dispose,
+    ):
+        await migrate_cli.run_main_migrations()
+        mock_auto_migrate.assert_awaited_once()
+        mock_dispose.assert_awaited_once()
+
+    # 2. Failure path still disposes engine in finally
+    with (
+        patch(
+            "document_ia_infra.data.migrate.migration_service.auto_migrate",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("db unreachable"),
+        ) as mock_auto_migrate,
+        patch(
+            "document_ia_infra.data.migrate.database_manager.dispose_async",
+            new_callable=AsyncMock,
+        ) as mock_dispose,
+    ):
+        with pytest.raises(RuntimeError, match="db unreachable"):
+            await migrate_cli.run_main_migrations()
+        mock_auto_migrate.assert_awaited_once()
+        mock_dispose.assert_awaited_once()
+
+
+def test_migrate_cli_main_returns_exit_code() -> None:
+    # 1. Exit code 0 on success
+    with (
+        patch(
+            "document_ia_infra.data.migrate.migration_service.auto_migrate",
+            new_callable=AsyncMock,
+        ) as mock_auto_migrate,
+        patch(
+            "document_ia_infra.data.migrate.database_manager.dispose_async",
+            new_callable=AsyncMock,
+        ) as mock_dispose,
+    ):
+        assert migrate_cli.main() == 0
+        mock_auto_migrate.assert_awaited_once()
+        mock_dispose.assert_awaited_once()
+
+    # 2. Exit code 1 on failure
+    with (
+        patch(
+            "document_ia_infra.data.migrate.migration_service.auto_migrate",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("migration error"),
+        ) as mock_auto_migrate,
+        patch(
+            "document_ia_infra.data.migrate.database_manager.dispose_async",
+            new_callable=AsyncMock,
+        ) as mock_dispose,
+    ):
+        assert migrate_cli.main() == 1
+        mock_auto_migrate.assert_awaited_once()
+        mock_dispose.assert_awaited_once()

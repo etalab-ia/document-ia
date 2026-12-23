@@ -20,6 +20,7 @@ from document_ia_api.api.middleware.rate_limiting_middleware import RateLimitMid
 from document_ia_api.api.middleware.request_id_middleware import RequestIDMiddleware
 from document_ia_api.api.routes import router
 from document_ia_api.core.logging_setup import setup_logging
+from document_ia_api.infra.config import settings as infra_settings
 from document_ia_api.infra.database_service import database_service
 from document_ia_api.infra.redis_service import redis_service
 from document_ia_api.infra.s3_service import s3_service
@@ -53,7 +54,12 @@ async def lifespan(app: FastAPI):
         await database_service.check_database_connectivity(session)
 
     # Run database migrations (main database only; analytics is migrated by replicate_analytics)
-    await migration_service.auto_migrate()
+    if infra_settings.AUTO_MIGRATE:
+        await migration_service.auto_migrate()
+    else:
+        logger.info(
+            "AUTO_MIGRATE=false — skipping Alembic migrations in API lifespan (expected to run via initContainer/CLI)."
+        )
 
     webhook_consumer = AsyncIoConsumer[WebHookMessage](
         consumer_name=build_instance_consumer_name("api-webhook-consumer"),

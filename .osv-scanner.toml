@@ -15,3 +15,8 @@
 # id = "GHSA-0000-0000-0000"
 # ignoreUntil = 2026-12-15
 # reason = "[Owner: @nicolasSagon] Chemin de code non appelé par le worker ; attente du patch amont vX.Y.Z."
+
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-01-22
+reason = "[Owner: @nicolasSagon] Pillow ImageMath (CVE-2026-137940) n'est pas appelé dans document-ia ; attente de la release amont pillow>=13.1.0 sur PyPI."
