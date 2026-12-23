@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import ssl
 from pathlib import Path
@@ -26,6 +27,15 @@ logger = logging.getLogger(__name__)
 
 # Backwards-compatible alias
 _validate_schema_identifier = validate_schema_identifier
+
+DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS: float = 120.0
+DEFAULT_MIGRATION_UPGRADE_TIMEOUT_SECONDS: float = 300.0
+
+
+def _advisory_lock_key(scope: str) -> int:
+    """Compute a deterministic signed int64 PostgreSQL advisory lock key."""
+    digest = hashlib.sha256(f"document-ia:alembic:{scope}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
 
 
 def _is_insufficient_privilege_error(exc: DBAPIError) -> bool:
@@ -143,6 +153,8 @@ class MigrationService:
         schema: str | None = None,
         is_analytics: bool = False,
         ssl_context: ssl.SSLContext | bool | str | None = None,
+        lock_timeout_seconds: float = DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS,
+        upgrade_timeout_seconds: float = DEFAULT_MIGRATION_UPGRADE_TIMEOUT_SECONDS,
     ) -> None:
         if schema:
             validate_schema_identifier(schema)
@@ -160,51 +172,115 @@ class MigrationService:
         if schema:
             cfg.attributes["schema"] = schema
 
-        before = await self._get_db_revision(engine, schema=schema)
+        scope = f"{'analytics' if is_analytics else 'main'}:{schema or 'public'}"
+        lock_key = _advisory_lock_key(scope)
 
         logger.info(
-            "Démarrage des migrations Alembic %s -> head (rév. avant: %s)",
+            "Acquiring PostgreSQL advisory lock for Alembic migrations %s (scope=%s, key=%d)...",
             label,
-            before or "<base>",
+            scope,
+            lock_key,
         )
 
-        # Upgrade (bloquant, dans un thread) + timeout
-        await asyncio.wait_for(
-            asyncio.to_thread(command.upgrade, cfg, "head"), timeout=300
-        )
+        async with engine.connect() as lock_conn:
+            lock_acquired = False
+            try:
+                try:
+                    await asyncio.wait_for(
+                        lock_conn.execute(
+                            text("SELECT pg_advisory_lock(:lock_key)"),
+                            {"lock_key": lock_key},
+                        ),
+                        timeout=lock_timeout_seconds,
+                    )
+                except TimeoutError:
+                    logger.error(
+                        "Timed out after %.1fs acquiring PostgreSQL advisory lock "
+                        "for Alembic migrations %s (scope=%s, key=%d)",
+                        lock_timeout_seconds,
+                        label,
+                        scope,
+                        lock_key,
+                    )
+                    raise
 
-        after = await self._get_db_revision(engine, schema=schema)
-
-        if before == after:
-            logger.info(
-                "Aucune migration à appliquer %s (DB déjà à jour). Rév. courante: %s",
-                label,
-                after or "<base>",
-            )
-        else:
-            applied = self._revisions_between(cfg, lower=before, upper=after)
-            if applied:
+                lock_acquired = True
                 logger.info(
-                    "Migrations appliquées %s (%d): %s",
+                    "Acquired PostgreSQL advisory lock for Alembic migrations %s (scope=%s, key=%d)",
                     label,
-                    len(applied),
-                    ", ".join(applied),
+                    scope,
+                    lock_key,
                 )
-            else:
+
+                before = await self._get_db_revision(engine, schema=schema)
+
                 logger.info(
-                    "Migrations appliquées %s (bornes): %s -> %s",
+                    "Démarrage des migrations Alembic %s -> head (rév. avant: %s)",
+                    label,
+                    before or "<base>",
+                )
+
+                # Upgrade (bloquant, dans un thread) + timeout
+                await asyncio.wait_for(
+                    asyncio.to_thread(command.upgrade, cfg, "head"),
+                    timeout=upgrade_timeout_seconds,
+                )
+
+                after = await self._get_db_revision(engine, schema=schema)
+
+                if before == after:
+                    logger.info(
+                        "Aucune migration à appliquer %s (DB déjà à jour). Rév. courante: %s",
+                        label,
+                        after or "<base>",
+                    )
+                else:
+                    applied = self._revisions_between(cfg, lower=before, upper=after)
+                    if applied:
+                        logger.info(
+                            "Migrations appliquées %s (%d): %s",
+                            label,
+                            len(applied),
+                            ", ".join(applied),
+                        )
+                    else:
+                        logger.info(
+                            "Migrations appliquées %s (bornes): %s -> %s",
+                            label,
+                            before or "<base>",
+                            after or "<inconnue>",
+                        )
+
+                logger.info(
+                    "Révision %s avant: %s | après: %s",
                     label,
                     before or "<base>",
                     after or "<inconnue>",
                 )
-
-        logger.info(
-            "Révision %s avant: %s | après: %s",
-            label,
-            before or "<base>",
-            after or "<inconnue>",
-        )
-        logger.info("Migrations Alembic %s terminées avec succès ✅", label)
+                logger.info("Migrations Alembic %s terminées avec succès ✅", label)
+            finally:
+                if lock_acquired:
+                    try:
+                        await lock_conn.execute(
+                            text("SELECT pg_advisory_unlock(:lock_key)"),
+                            {"lock_key": lock_key},
+                        )
+                        logger.info(
+                            "Released PostgreSQL advisory lock for Alembic migrations %s (scope=%s, key=%d)",
+                            label,
+                            scope,
+                            lock_key,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to explicitly release PostgreSQL advisory lock "
+                            "for Alembic migrations %s (scope=%s, key=%d); "
+                            "closing the session connection will release it automatically.",
+                            label,
+                            scope,
+                            lock_key,
+                            exc_info=True,
+                        )
 
     async def auto_migrate(self) -> None:
         await self._run_migrations(

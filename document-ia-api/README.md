@@ -33,7 +33,7 @@ Main API variables:
 | `HOST` | `0.0.0.0` | HTTP server host |
 | `PORT` | `8000` | HTTP server port |
 | `BASE_URL` | `""` | External API base URL |
-| `AUTO_MIGRATE` | `true` | Run Alembic migrations on startup |
+| `AUTO_MIGRATE` | `true` | Run Alembic migrations in FastAPI lifespan on startup (`false` when delegated to an `initContainer` / CLI) |
 | `APP_ENV` | `prod` | Runtime environment (also affects API key format) |
 | `API_KEY_VERSION` | `2` | API key format version (`1` legacy or `2` cryptographically bound) |
 | `API_KEY_ALLOW_V1` | `true` | Allow legacy `v1` keys during the 20-day rotation window |
@@ -109,14 +109,32 @@ OpenAPI documentation:
 
 Alembic configuration and migration scripts are shared in `document-ia-infra/` (`document-ia-infra/alembic.ini` and `document-ia-infra/alembic/`).
 
+### Running migrations via CLI
+
+Use the dedicated migration CLI (recommended for CI, local runs, and Kubernetes `initContainer`s):
+
+```bash
+uv run --directory document-ia-api python -m document_ia_infra.data.migrate
+```
+
+Raw Alembic commands remain available for development:
+
 ```bash
 cd document-ia-api
 uv run alembic -c ../document-ia-infra/alembic.ini upgrade head
 uv run alembic -c ../document-ia-infra/alembic.ini downgrade -1
 ```
 
-Startup migration note:
-- On startup, the API runs `auto_migrate()` for the **main operational database only** and does not require any `ANALYTICS_*` variables.
+### Distributed locking (`pg_advisory_lock`)
+
+`MigrationService` serializes concurrent Alembic upgrades using a session-level PostgreSQL advisory lock (`SELECT pg_advisory_lock(:lock_key)` / `SELECT pg_advisory_unlock(:lock_key)`) on a dedicated connection, with deterministic signed 64-bit keys scoped by target database and schema (`main:<schema>` vs `analytics:<schema>`).
+
+This prevents race conditions when multiple replicas or `initContainer`s start concurrently against the same database, and guarantees lock release on error or connection drop (with a 120s lock acquisition timeout and a 300s upgrade timeout).
+
+### Startup behavior (`AUTO_MIGRATE`) and Kubernetes `initContainer` pattern
+
+- When `AUTO_MIGRATE=true` (default), the API runs `migration_service.auto_migrate()` during FastAPI lifespan startup for the **main operational database only** (no `ANALYTICS_*` variables required).
+- For multi-replica Kubernetes deployments, the recommended pattern is to run `python -m document_ia_infra.data.migrate` in a dedicated `initContainer` and set `AUTO_MIGRATE=false` on the API container. When `AUTO_MIGRATE=false`, the API lifespan skips Alembic migrations completely so replicas start fast without running migrations in-process.
 - Analytics schema migrations (`auto_migrate_analytics()`) are owned and executed by the `replicate_analytics` scheduled job in `document-ia-worker` (see [docs/ANALYTICS_MIGRATION_AND_REPLICATION.md](../docs/ANALYTICS_MIGRATION_AND_REPLICATION.md)).
 
 ## Quality and tests
